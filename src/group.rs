@@ -312,6 +312,25 @@ impl Group {
         if self.state == State::Completing { Err(ResponseError::RebalanceInProgress) } else { Ok(()) }
     }
 
+    /// Whether this sender may commit offsets for the group in a transaction. Such
+    /// a commit counts even while the group rebalances: its records will.
+    pub fn check_transactional_commit(
+        &mut self,
+        id: &StrBytes,
+        instance: Option<&StrBytes>,
+        generation: i32,
+        now: Instant,
+    ) -> Outcome<()> {
+        // Older producers do not tell on whose behalf they commit.
+        let unnamed = id.is_empty() && instance.is_none();
+        if generation < 0 && (unnamed || self.members.is_empty()) {
+            return Ok(());
+        }
+        self.check_generation(id, instance, generation)?;
+        self.members.get_mut(id).expect("checked above").alive(now);
+        Ok(())
+    }
+
     /// The next time at which `tick` has something to do.
     pub fn next_deadline(&self) -> Option<Instant> {
         let members = self.members.values().filter_map(Member::expires);

@@ -18,7 +18,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
-from targets import TARGETS, java, java_command, kcat
+from targets import KAFKA, ROOT, TARGETS, java, java_command, kcat
 
 CASES = []
 
@@ -566,6 +566,124 @@ def compacted_topics_need_keys(t):
     keyed(t, "keys-only", "k:v")
     assert offsets(t, "keys-only", -1) == ["keys-only:0:1"]
     return re.findall(r"failed.*?: (Broker.*)", refused.stderr), exception(java_refused)
+
+
+def txn(t, scenario, name=None):
+    """Runs a scenario of Txn.java and returns what it reports, by line."""
+    out = ok(subprocess.run(
+        ["java", "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC", "-cp", f"{KAFKA}/libs/*",
+         str(ROOT / "harness/Txn.java"), t.bootstrap, scenario, name or f"txn-{scenario}"],
+        capture_output=True, text=True, timeout=150))
+    # Which partition of its offsets topic Kafka lists here is an internal matter.
+    out = re.sub(r"__consumer_offsets-\d+(, )?", "", out)
+    assert "stuck" not in out, out
+    return dict(line.split(": ", 1) for line in out.splitlines())
+
+
+@case
+def txn_visibility(t):
+    seen = txn(t, "visibility")
+    assert seen["open, committed"] == " | end 0", seen
+    assert seen["open, uncommitted"] == "0=a 1=b | end 2", seen
+    assert seen["last, committed"] == "0=a 1=b 5=d | end 7", seen
+    return seen
+
+
+@case
+def txn_interleaved(t):
+    seen = txn(t, "interleaved")
+    assert seen["all done, committed"] == "1=b1 3=b2 5=b3 8=a3 | end 10", seen
+    return seen
+
+
+@case
+def txn_fencing(t):
+    return txn(t, "fencing")
+
+
+@case
+def txn_offsets(t):
+    seen = txn(t, "offsets")
+    assert (seen["aborted"], seen["committed"]) == ("null", "m2 3"), seen
+    return seen
+
+
+@case
+def txn_times(t):
+    return txn(t, "times")
+
+
+@case
+def txn_timeout(t):
+    seen = txn(t, "timeout")
+    assert seen["timed out, committed"] == " | end 2", seen
+    return seen
+
+
+@case
+def txn_refusals(t):
+    return txn(t, "refusals")
+
+
+@case
+def txn_many(t):
+    seen = txn(t, "many")
+    assert seen == {"failures": "[]", "records": "1782", "complete and in order": "true",
+                    "aborted ones seen": "false"}, seen
+    return seen
+
+
+@case
+def txn_compaction(t):
+    return txn(t, "compaction")
+
+
+@case
+def txn_librdkafka(t):
+    """kcat puts everything it sends into one transaction."""
+    create(t, "txn-kcat", 2)
+    lines = [f"m{i}" for i in range(5000)]
+    for _ in range(2):
+        ok(kcat(t, "-P", "-t", "txn-kcat", "-p", 0, "-X", "transactional.id=kcat",
+                stdin="\n".join(lines) + "\n"))
+    got = ok(kcat(t, "-C", "-t", "txn-kcat", "-p", 0, "-o", "beginning", "-e", "-q",
+                  "-X", "isolation.level=read_committed")).splitlines()
+    assert got == lines + lines, len(got)
+    ends = offsets(t, "txn-kcat", -1)
+    assert ends == ["txn-kcat:0:10002", "txn-kcat:1:0"], ends
+    return ends
+
+
+@case
+def txn_tools(t):
+    """Kafka's own tool for administrators."""
+    create(t, "txn-tool")
+    ok(kcat(t, "-P", "-t", "txn-tool", "-p", 0, "-X", "transactional.id=tool", stdin="x\n"))
+    tool = lambda *args: ok(java("kafka-transactions", "--bootstrap-server", t.bootstrap, *args))
+    listed = [r.split() for r in tool("list").splitlines() if r.startswith("tool ")]
+    pattern = [r.split()[0] for r in tool("list", "--transactional-id-pattern", "to+l").splitlines()[1:]]
+    described = dict(zip(*(r.split("\t") for r in tool("describe", "--transactional-id", "tool").splitlines())))
+    producers = [r.split() for r in
+                 tool("describe-producers", "--topic", "txn-tool", "--partition", "0").splitlines()]
+    hanging = tool("find-hanging", "--broker-id", "1").splitlines()[1:]
+    assert len(listed) == 1 and listed[0][-1] == "CompleteCommit", listed
+    described = {k.strip(): v.strip() for k, v in described.items()}
+    # Ids and times are different every time.
+    described = {k: v for k, v in described.items() if k in ("TransactionalId", "ProducerEpoch", "TransactionState")}
+    header, row = producers
+    row = [v for k, v in zip(header, row) if k not in ("ProducerId", "LastTimestamp")]
+    return pattern, described, row, hanging
+
+
+@case
+def zz_transaction_survives_kill(t):
+    before = txn(t, "beforeCrash", "txn-crash")
+    t.kill()
+    t.start(fresh=False)
+    after = txn(t, "afterCrash", "txn-crash")
+    assert after["after, committed"] == "2=committed | end 4", after
+    assert after["offset"] == "1", after
+    return before, after
 
 
 @case

@@ -19,11 +19,13 @@ use crate::handlers::{APIS, Broker, api_versions};
 /// Kafka's `socket.request.max.bytes`.
 const MAX_REQUEST: usize = 100 * 1024 * 1024;
 
-/// Accepts connections, and looks after consumer groups and logs, until the task is dropped.
+/// Accepts connections, and looks after groups, transactions and logs, until the task is dropped.
 pub async fn serve(listener: TcpListener, broker: Arc<Broker>) {
+    tokio::task::block_in_place(|| broker.resume_transactions());
     tokio::select! {
         () = accept(listener, &broker) => {}
         () = broker.run_group_timers() => {}
+        () = broker.run_transaction_timeouts() => {}
         () = broker.run_upkeep() => {}
     }
 }

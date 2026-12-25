@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use kafka_protocol::ResponseError;
-use kafka_protocol::messages::api_versions_response::ApiVersion;
+use kafka_protocol::messages::api_versions_response::{ApiVersion, FinalizedFeatureKey, SupportedFeatureKey};
 use kafka_protocol::messages::create_partitions_response::CreatePartitionsTopicResult;
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
 use kafka_protocol::messages::create_topics_response::{CreatableTopicConfigs, CreatableTopicResult};
@@ -13,7 +13,7 @@ use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
 use kafka_protocol::messages::describe_configs_response::{
     DescribeConfigsResourceResult, DescribeConfigsResult,
 };
-use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
+use kafka_protocol::messages::fetch_response::{AbortedTransaction, FetchableTopicResponse, PartitionData};
 use kafka_protocol::messages::incremental_alter_configs_request::AlterableConfig;
 use kafka_protocol::messages::incremental_alter_configs_response::AlterConfigsResourceResponse;
 use kafka_protocol::messages::list_offsets_response::{
@@ -30,12 +30,13 @@ use tokio::task::block_in_place;
 use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
-use crate::batch::{validate, validate_keys};
+use crate::batch::{BatchHeader, validate, validate_keys};
 use crate::catalog::{ApiError, Catalog, Topic, check_name};
 use crate::config::{CLEANUP_POLICY, Kind, Overrides, SETTINGS, TopicSettings, list};
 use crate::group::Client;
 use crate::groups::Groups;
 use crate::log::LEADER_EPOCH;
+use crate::transactions::Transactions;
 
 /// What clients may send. Anything else is refused at the connection.
 pub const APIS: &[(ApiKey, i16, i16)] = &[
@@ -56,28 +57,42 @@ pub const APIS: &[(ApiKey, i16, i16)] = &[
     (ApiKey::CreateTopics, 2, 7),
     (ApiKey::DeleteTopics, 1, 6),
     (ApiKey::InitProducerId, 0, 5),
+    (ApiKey::AddPartitionsToTxn, 0, 5),
+    (ApiKey::AddOffsetsToTxn, 0, 4),
+    (ApiKey::EndTxn, 0, 5),
+    (ApiKey::TxnOffsetCommit, 0, 6),
     (ApiKey::DescribeConfigs, 1, 4),
     (ApiKey::CreatePartitions, 0, 3),
     (ApiKey::DeleteGroups, 0, 3),
     (ApiKey::IncrementalAlterConfigs, 0, 1),
     (ApiKey::OffsetDelete, 0, 0),
+    (ApiKey::DescribeProducers, 0, 0),
+    (ApiKey::DescribeTransactions, 0, 0),
+    (ApiKey::ListTransactions, 0, 2),
 ];
+
+/// Tells clients that they may use the newer transaction protocol.
+const TRANSACTION_FEATURE: (StrBytes, i16) = (StrBytes::from_static_str("transaction.version"), 2);
 
 /// Upper bound on one fetch response, whatever the client asks for
 /// (Kafka's `fetch.max.bytes`).
 const FETCH_MAX_BYTES: usize = 55 * 1024 * 1024;
+/// Isolation level of consumers that want only what has been committed.
+const READ_COMMITTED: i8 = 1;
 /// Resource type of topics in the APIs about settings.
 const TOPIC_RESOURCE: i8 = 2;
 
 pub struct Broker {
     pub catalog: Catalog,
     pub groups: Groups,
+    pub transactions: Transactions,
     pub node_id: i32,
     pub advertised_host: String,
     pub advertised_port: u16,
     pub auto_create_topics: bool,
     pub retention_check_interval: Duration,
     pub compaction_check_interval: Duration,
+    pub transaction_check_interval: Duration,
 }
 
 pub(crate) fn code<T>(result: &Result<T, ResponseError>) -> i16 {
@@ -93,13 +108,21 @@ pub(crate) fn now_ms() -> i64 {
 }
 
 pub fn api_versions(error_code: i16) -> ApiVersionsResponse {
-    ApiVersionsResponse::default().with_error_code(error_code).with_api_keys(
-        APIS.iter()
-            .map(|&(key, min, max)| {
-                ApiVersion::default().with_api_key(key as i16).with_min_version(min).with_max_version(max)
-            })
-            .collect(),
-    )
+    let apis = APIS.iter().map(|&(key, min, max)| {
+        ApiVersion::default().with_api_key(key as i16).with_min_version(min).with_max_version(max)
+    });
+    let (name, version) = TRANSACTION_FEATURE;
+    let supported = SupportedFeatureKey::default().with_name(name.clone()).with_max_version(version);
+    let finalized = FinalizedFeatureKey::default()
+        .with_name(name)
+        .with_max_version_level(version)
+        .with_min_version_level(version);
+    ApiVersionsResponse::default()
+        .with_error_code(error_code)
+        .with_api_keys(apis.collect())
+        .with_supported_features(vec![supported])
+        .with_finalized_features(vec![finalized])
+        .with_finalized_features_epoch(0)
 }
 
 impl Broker {
@@ -114,7 +137,7 @@ impl Broker {
             RequestKind::ApiVersions(_) => ResponseKind::ApiVersions(api_versions(0)),
             RequestKind::Produce(r) => {
                 let acks = r.acks;
-                let response = block_in_place(|| self.produce(r));
+                let response = block_in_place(|| self.produce(r, version));
                 if acks == 0 {
                     let failed = response.responses.iter().flat_map(|t| &t.partition_responses);
                     // Closing is the only way to tell this client about a failure.
@@ -141,8 +164,23 @@ impl Broker {
                 ResponseKind::CreatePartitions(block_in_place(|| self.create_partitions(r)))
             }
             RequestKind::InitProducerId(r) => {
-                ResponseKind::InitProducerId(block_in_place(|| self.init_producer_id(r)))
+                ResponseKind::InitProducerId(block_in_place(|| self.init_producer_id(r, version)))
             }
+            RequestKind::AddPartitionsToTxn(r) => {
+                ResponseKind::AddPartitionsToTxn(block_in_place(|| self.add_partitions_to_txn(r, version)))
+            }
+            RequestKind::AddOffsetsToTxn(r) => {
+                ResponseKind::AddOffsetsToTxn(block_in_place(|| self.add_offsets_to_txn(r, version)))
+            }
+            RequestKind::TxnOffsetCommit(r) => {
+                ResponseKind::TxnOffsetCommit(block_in_place(|| self.txn_offset_commit(r, version)))
+            }
+            RequestKind::EndTxn(r) => ResponseKind::EndTxn(block_in_place(|| self.end_txn(r, version))),
+            RequestKind::DescribeProducers(r) => ResponseKind::DescribeProducers(self.describe_producers(r)),
+            RequestKind::DescribeTransactions(r) => {
+                ResponseKind::DescribeTransactions(self.describe_transactions(r))
+            }
+            RequestKind::ListTransactions(r) => ResponseKind::ListTransactions(self.list_transactions(r)),
             RequestKind::DescribeConfigs(r) => ResponseKind::DescribeConfigs(self.describe_configs(r)),
             RequestKind::IncrementalAlterConfigs(r) => {
                 ResponseKind::IncrementalAlterConfigs(block_in_place(|| self.alter_configs(r)))
@@ -179,15 +217,41 @@ impl Broker {
         }
     }
 
-    fn produce(&self, request: ProduceRequest) -> ProduceResponse {
+    pub(crate) fn produce(&self, request: ProduceRequest, version: i16) -> ProduceResponse {
         let now = now_ms();
         let acks_valid = (-1..=1).contains(&request.acks);
+        let topics: Vec<_> = request
+            .topic_data
+            .iter()
+            // Version 13 replaced names with ids; the unused one stays at its default.
+            .map(|t| self.lookup(t.name.is_empty(), &t.name, t.topic_id))
+            .collect();
+        // Transactional batches, valid or not: a client that gets an error aborts.
+        let mut batches = Vec::new();
+        for (t, topic) in request.topic_data.iter().zip(&topics) {
+            let Ok(topic) = topic else { continue };
+            for p in t.partition_data.iter().filter(|p| acks_valid && topic.partition(p.index).is_some()) {
+                let header = p.records.as_ref().and_then(|r| BatchHeader::parse(r));
+                if let Some(h) = header.filter(BatchHeader::is_transactional) {
+                    batches.push(((h.producer_id, h.producer_epoch), (topic.id, p.index)));
+                }
+            }
+        }
+        let id = request.transactional_id.as_ref().map_or("", |id| id.as_str());
+        let slot = match batches.is_empty() {
+            true => None,
+            false if id.is_empty() => Some(Err(ResponseError::TransactionalIdAuthorizationFailed)),
+            false => Some(self.transaction_slot(id)),
+        };
+        // Older versions come after a request that adds the partitions.
+        let enlist = |slot| self.enlist(id, slot, &batches, version >= 12);
+        let transaction = slot.as_ref().map(|slot| slot.as_ref().map_err(|e| *e).and_then(enlist));
+
         let responses = request
             .topic_data
             .into_iter()
-            .map(|t| {
-                // Version 13 replaced names with ids; the unused one stays at its default.
-                let topic = self.lookup(t.name.is_empty(), &t.name, t.topic_id);
+            .zip(&topics)
+            .map(|(t, topic)| {
                 let partitions = t.partition_data.iter().map(|p| {
                     let result = (|| {
                         if !acks_valid {
@@ -200,6 +264,12 @@ impl Broker {
                         let header = validate(&records, topic.settings.max_message_bytes as usize, now)?;
                         if topic.settings.compact {
                             validate_keys(&header, &records)?;
+                        }
+                        if header.is_transactional() {
+                            let transaction = transaction.as_ref().expect("looked up above");
+                            let transaction = transaction.as_ref().map_err(|e| *e)?;
+                            let sender = (header.producer_id, header.producer_epoch);
+                            transaction.check(sender, (topic.id, p.index))?;
                         }
                         partition.append(&records, &header)
                     })();
@@ -255,6 +325,7 @@ impl Broker {
         const EARLIEST_LOCAL: i64 = -4;
         const LATEST_TIERED: i64 = -5;
 
+        let committed = request.isolation_level == READ_COMMITTED;
         let topics = request.topics.into_iter().map(|t| {
             let topic = self.lookup(false, &t.name, Uuid::nil());
             let partitions = t.partitions.iter().map(|p| {
@@ -263,13 +334,20 @@ impl Broker {
                     let partition =
                         topic.partition(p.partition_index).ok_or(ResponseError::UnknownTopicOrPartition)?;
                     check_epoch(p.current_leader_epoch)?;
+                    // Taken first: what is found later may be beyond it, but not hidden.
+                    let end = if committed {
+                        partition.log().last_stable_offset()
+                    } else {
+                        partition.log().end_offset()
+                    };
+                    let visible = |found: Option<(i64, i64)>| found.filter(|f| !committed || f.0 < end);
                     match p.timestamp {
-                        LATEST => Ok(Some((partition.log().end_offset(), -1))),
+                        LATEST => Ok(Some((end, -1))),
                         // Without tiered storage, all data is local.
                         EARLIEST | EARLIEST_LOCAL => Ok(Some((partition.log().start_offset(), -1))),
                         LATEST_TIERED => Ok(None),
-                        MAX_TIMESTAMP => partition.offset_of_max_time(),
-                        t if t >= 0 => partition.offset_for_time(t),
+                        MAX_TIMESTAMP => partition.offset_of_max_time().map(visible),
+                        t if t >= 0 => partition.offset_for_time(t).map(visible),
                         _ => Err(ResponseError::UnsupportedVersion),
                     }
                 })();
@@ -466,19 +544,6 @@ impl Broker {
         CreatePartitionsResponse::default().with_results(results.collect())
     }
 
-    fn init_producer_id(&self, request: InitProducerIdRequest) -> InitProducerIdResponse {
-        let result = if request.transactional_id.is_some() {
-            Err(ResponseError::InvalidRequest) // Transactions are milestone 3.
-        } else {
-            self.catalog.new_producer_id().map_err(|e| e.0)
-        };
-        let response = InitProducerIdResponse::default().with_error_code(code(&result));
-        match result {
-            Ok(id) => response.with_producer_id(ProducerId(id)).with_producer_epoch(0),
-            Err(_) => response.with_producer_id(ProducerId(-1)).with_producer_epoch(-1),
-        }
-    }
-
     fn alter_configs(&self, request: IncrementalAlterConfigsRequest) -> IncrementalAlterConfigsResponse {
         let responses = request.resources.into_iter().map(|r| {
             let result = if r.resource_type == TOPIC_RESOURCE {
@@ -613,7 +678,7 @@ fn fetch_once(
     topics: &[Result<Arc<Topic>, ResponseError>],
 ) -> (FetchResponse, usize, bool) {
     let limit = (request.max_bytes.max(0) as usize).min(FETCH_MAX_BYTES);
-    let read_committed = request.isolation_level == 1;
+    let committed = request.isolation_level == READ_COMMITTED;
     let mut total = 0;
     let mut failed = false;
     let responses = request
@@ -630,18 +695,24 @@ fn fetch_once(
                     let room = (p.partition_max_bytes.max(0) as usize).min(limit.saturating_sub(total));
                     // One batch always gets through, or a consumer whose limits
                     // are smaller than the next batch would be stuck forever.
-                    partition.fetch(p.fetch_offset, room, total == 0)
+                    partition.fetch(p.fetch_offset, room, total == 0, committed)
                 })();
                 let response = PartitionData::default()
                     .with_partition_index(p.partition)
                     .with_error_code(code(&result))
-                    .with_aborted_transactions(read_committed.then(Vec::new));
+                    .with_aborted_transactions(committed.then(Vec::new));
                 match result {
                     Ok(f) => {
                         total += f.records.len();
+                        let aborted = f.aborted.iter().map(|a| {
+                            AbortedTransaction::default()
+                                .with_producer_id(ProducerId(a.producer_id))
+                                .with_first_offset(a.first_offset)
+                        });
                         response
+                            .with_aborted_transactions(committed.then(|| aborted.collect()))
                             .with_high_watermark(f.end_offset)
-                            .with_last_stable_offset(f.end_offset)
+                            .with_last_stable_offset(f.last_stable_offset)
                             .with_log_start_offset(f.start_offset)
                             .with_records(Some(f.records))
                     }

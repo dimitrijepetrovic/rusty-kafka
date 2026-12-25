@@ -15,6 +15,7 @@ use siphasher::sip128::SipHasher13;
 use uuid::Uuid;
 
 use crate::batch::{BatchHeader, HEADER_LEN, Record};
+use crate::log::AbortedTransaction;
 
 /// Keys looked at in one pass. A log with more takes several passes. This many
 /// just fit a hash table of 4 Mi slots, about 105 MB.
@@ -25,6 +26,26 @@ pub struct Source {
     pub base_offset: i64,
     pub path: PathBuf,
     pub size: u64,
+}
+
+/// First offset and marker of aborted transactions, in order, by producer.
+pub struct Aborted(HashMap<i64, Vec<(i64, i64)>>);
+
+impl Aborted {
+    pub fn new<'a>(transactions: impl Iterator<Item = &'a AbortedTransaction>) -> Self {
+        let mut by_producer: HashMap<_, Vec<_>> = HashMap::new();
+        for t in transactions {
+            by_producer.entry(t.producer_id).or_default().push((t.first_offset, t.marker));
+        }
+        Self(by_producer)
+    }
+
+    fn contains(&self, batch: &BatchHeader) -> bool {
+        let Some(ranges) = self.0.get(&batch.producer_id) else { return false };
+        // A producer has one transaction at a time.
+        let next = ranges.partition_point(|r| r.0 <= batch.base_offset);
+        batch.is_transactional() && next > 0 && batch.base_offset < ranges[next - 1].1
+    }
 }
 
 /// Returned as an error when the broker or the topic goes away during a pass.
@@ -84,6 +105,7 @@ impl Newest {
         sources: &[Source],
         from: i64,
         to: i64,
+        aborted: &Aborted,
         max_keys: usize,
         stop: &AtomicBool,
     ) -> anyhow::Result<Self> {
@@ -91,7 +113,7 @@ impl Newest {
         let mut newest = Self { offsets: HashMap::new(), hasher, end: to };
         for source in sources {
             let finished = each_batch(source, stop, |header, batch| {
-                if header.last_offset() < from {
+                if header.last_offset() < from || header.is_control() || aborted.contains(&header) {
                     return Ok(true);
                 }
                 let known = newest.offsets.len();
@@ -135,6 +157,9 @@ pub struct Rules<'a> {
     /// Base offset of the last batch of every producer. It carries the sequence
     /// number to expect next, so it stays even if none of its records do.
     pub last_batches: &'a HashMap<i64, i64>,
+    pub aborted: &'a Aborted,
+    /// How far earlier passes got. Aborted data below this is gone.
+    pub clean_until: i64,
 }
 
 impl Rules<'_> {
@@ -143,13 +168,17 @@ impl Rules<'_> {
         if header.base_offset >= self.newest.end {
             return Ok(Some(batch));
         }
+        if header.is_control() {
+            return self.apply_to_marker(header, batch);
+        }
         let payload = header.payload(&batch)?;
         let records = header.records(&payload)?;
         let horizon = header.delete_horizon();
+        let aborted = self.aborted.contains(header);
         let tombstones_expired = horizon.is_some_and(|h| self.now_ms >= h);
         let kept: Vec<_> = records
             .iter()
-            .filter(|r| self.newest.is_current(r) && (r.has_value || !tombstones_expired))
+            .filter(|r| !aborted && self.newest.is_current(r) && (r.has_value || !tombstones_expired))
             .collect();
         if kept.is_empty() && self.last_batches.get(&header.producer_id) != Some(&header.base_offset) {
             return Ok(None);
@@ -162,6 +191,24 @@ impl Rules<'_> {
             return Ok(Some(batch));
         }
         header.rebuild(&batch, &kept, new_horizon).map(Some)
+    }
+
+    /// Markers go like tombstones do, but only once their transaction is settled
+    /// on disk. Before that, its data would count as undecided after a restart.
+    fn apply_to_marker(&self, header: &BatchHeader, batch: Bytes) -> anyhow::Result<Option<Bytes>> {
+        if header.base_offset >= self.clean_until {
+            return Ok(Some(batch));
+        }
+        match header.delete_horizon() {
+            Some(horizon) if self.now_ms >= horizon => Ok(None),
+            Some(_) => Ok(Some(batch)),
+            None => {
+                let payload = header.payload(&batch)?;
+                let records = header.records(&payload)?;
+                let horizon = self.now_ms.saturating_add(self.delete_retention_ms);
+                header.rebuild(&batch, &records.iter().collect::<Vec<_>>(), Some(horizon)).map(Some)
+            }
+        }
     }
 }
 

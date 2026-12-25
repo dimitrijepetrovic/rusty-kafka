@@ -1,28 +1,18 @@
-//! Committed consumer offsets, kept in memory and in an append-only file.
+//! Committed consumer offsets, kept in memory and in a journal.
 //!
-//! `offsets.log` is a sequence of entries: payload length and CRC-32C (both
-//! big-endian u32), then the payload as JSON. One commit request is one entry,
-//! so it survives a crash as a whole or not at all. The file is rewritten
-//! without outdated entries at startup and whenever it has grown severalfold.
-//!
-//! Topics are recorded by id, so a recreated topic does not inherit offsets.
+//! One commit request is one journal entry, so it survives a crash as a whole or
+//! not at all. Topics are recorded by id, so a recreated topic does not inherit
+//! offsets.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
-use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use tracing::{error, warn};
 use uuid::Uuid;
 
-use crate::catalog::replace_file;
+use crate::journal::Journal;
 
 const FILE: &str = "offsets.log";
-/// Below this size the file is not worth rewriting.
-const REWRITE_MIN: u64 = 4 << 20;
-const REWRITE_GROWTH: u64 = 4;
 
 /// Topic id and partition.
 pub type Key = (Uuid, i32);
@@ -45,40 +35,27 @@ enum Entry {
     Delete { group: String, keys: Vec<Key> },
 }
 
+type Groups = HashMap<String, BTreeMap<Key, Committed>>;
+
 pub struct Offsets {
-    dir: PathBuf,
-    file: File,
-    len: u64,
-    rewrite_at: u64,
+    journal: Journal,
     /// Contains no groups without offsets.
-    groups: HashMap<String, BTreeMap<Key, Committed>>,
+    groups: Groups,
 }
 
 impl Offsets {
     /// Drops the offsets of topics that do not exist any more.
     pub fn open(dir: &Path, exists: impl Fn(Uuid) -> bool) -> anyhow::Result<Self> {
-        let path = dir.join(FILE);
-        let data = if path.exists() { fs::read(&path)? } else { Vec::new() };
-        let mut groups = HashMap::new();
-        let mut rest = &data[..];
-        while let Some((payload, after)) = split_entry(rest) {
-            let entry = serde_json::from_slice(payload)
-                .with_context(|| format!("{} was written by another version", path.display()))?;
-            apply(&mut groups, entry);
-            rest = after;
-        }
-        if !rest.is_empty() {
-            warn!("dropping {} damaged bytes at the end of {}", rest.len(), path.display());
-        }
-        groups.retain(|_, offsets: &mut BTreeMap<Key, _>| {
+        let mut groups = Groups::new();
+        Journal::read(dir, FILE, |entry| apply(&mut groups, entry))?;
+        groups.retain(|_, offsets| {
             offsets.retain(|key, _| exists(key.0));
             !offsets.is_empty()
         });
-        let (file, len) = write_all(dir, &groups)?;
-        Ok(Self { dir: dir.to_owned(), file, len, rewrite_at: next_rewrite(len), groups })
+        Ok(Self { journal: Journal::create(dir, FILE, entries(&groups))?, groups })
     }
 
-    pub fn groups(&self) -> &HashMap<String, BTreeMap<Key, Committed>> {
+    pub fn groups(&self) -> &Groups {
         &self.groups
     }
 
@@ -106,34 +83,28 @@ impl Offsets {
     }
 
     pub fn sync(&self) -> std::io::Result<()> {
-        self.file.sync_all()
+        self.journal.sync()
     }
 
     fn append(&mut self, entry: Entry) -> anyhow::Result<()> {
-        let mut buf = Vec::new();
-        encode(&mut buf, &entry)?;
-        // After a failure `len` is unchanged, so the next entry overwrites
-        // whatever part of this one was written.
-        self.file.write_all_at(&buf, self.len)?;
-        self.len += buf.len() as u64;
+        self.journal.append(&entry)?;
         apply(&mut self.groups, entry);
-        if self.len >= self.rewrite_at {
-            match write_all(&self.dir, &self.groups) {
-                Ok((file, len)) => (self.file, self.len) = (file, len),
-                // The existing file is still complete, only large.
-                Err(e) => error!("rewriting {FILE}: {e:#}"),
-            }
-            self.rewrite_at = next_rewrite(self.len);
+        if self.journal.has_grown() {
+            self.journal.rewrite(entries(&self.groups));
         }
         Ok(())
     }
 }
 
-fn next_rewrite(len: u64) -> u64 {
-    (len * REWRITE_GROWTH).max(REWRITE_MIN)
+/// One for every group: all its offsets.
+fn entries(groups: &Groups) -> impl Iterator<Item = Entry> {
+    groups.iter().map(|(group, offsets)| Entry::Commit {
+        group: group.clone(),
+        offsets: offsets.iter().map(|(k, c)| (*k, c.clone())).collect(),
+    })
 }
 
-fn apply(groups: &mut HashMap<String, BTreeMap<Key, Committed>>, entry: Entry) {
+fn apply(groups: &mut Groups, entry: Entry) {
     match entry {
         Entry::Commit { group, offsets } => groups.entry(group).or_default().extend(offsets),
         Entry::Delete { group, keys } => {
@@ -148,37 +119,10 @@ fn apply(groups: &mut HashMap<String, BTreeMap<Key, Committed>>, entry: Entry) {
     }
 }
 
-fn encode(buf: &mut Vec<u8>, entry: &Entry) -> anyhow::Result<()> {
-    let payload = serde_json::to_vec(entry)?;
-    buf.extend(u32::try_from(payload.len())?.to_be_bytes());
-    buf.extend(crc32c::crc32c(&payload).to_be_bytes());
-    buf.extend(payload);
-    Ok(())
-}
-
-/// The first payload and what follows it, unless it is damaged or incomplete.
-fn split_entry(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (len, rest) = data.split_first_chunk()?;
-    let (crc, rest) = rest.split_first_chunk()?;
-    let (payload, rest) = rest.split_at_checked(u32::from_be_bytes(*len) as usize)?;
-    // A run of zeros would otherwise pass for empty entries.
-    let valid = !payload.is_empty() && crc32c::crc32c(payload) == u32::from_be_bytes(*crc);
-    valid.then_some((payload, rest))
-}
-
-/// Replaces the file with one that holds just the current offsets.
-fn write_all(dir: &Path, groups: &HashMap<String, BTreeMap<Key, Committed>>) -> anyhow::Result<(File, u64)> {
-    let mut buf = Vec::new();
-    for (group, offsets) in groups {
-        let offsets = offsets.iter().map(|(k, c)| (*k, c.clone())).collect();
-        encode(&mut buf, &Entry::Commit { group: group.clone(), offsets })?;
-    }
-    Ok((replace_file(dir, FILE, &buf)?, buf.len() as u64))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const A: Uuid = Uuid::from_u128(1);
     const B: Uuid = Uuid::from_u128(2);
@@ -212,7 +156,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut o = open(tmp.path());
         o.commit("g", vec![((A, 0), at(1))]).unwrap();
-        let first = o.len as usize;
+        let first = o.journal.len as usize;
         o.commit("g", vec![((A, 0), at(2)), ((A, 1), at(2))]).unwrap();
         drop(o);
         let path = tmp.path().join(FILE);
@@ -232,15 +176,15 @@ mod tests {
     fn the_file_stays_small_when_the_same_offsets_are_committed_repeatedly() {
         let tmp = tempfile::tempdir().unwrap();
         let mut o = open(tmp.path());
-        o.rewrite_at = 1000;
+        o.journal.rewrite_at = 1000;
         let mut largest = 0;
         for i in 0..100 {
             o.commit("g", vec![((A, 0), at(i))]).unwrap();
-            largest = largest.max(o.len);
-            o.rewrite_at = o.rewrite_at.min(1000);
+            largest = largest.max(o.journal.len);
+            o.journal.rewrite_at = o.journal.rewrite_at.min(1000);
         }
         assert!(largest < 1000, "{largest}");
-        assert_eq!(o.len, fs::metadata(tmp.path().join(FILE)).unwrap().len());
+        assert_eq!(o.journal.len, fs::metadata(tmp.path().join(FILE)).unwrap().len());
         drop(o);
         assert_eq!(open(tmp.path()).groups["g"][&(A, 0)], at(99));
     }

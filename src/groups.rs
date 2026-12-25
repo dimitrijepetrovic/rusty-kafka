@@ -32,7 +32,7 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{error, info};
 use uuid::Uuid;
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, Topic};
 use crate::group::{Client, Group, State, join_error, sync_error};
 use crate::handlers::{Broker, code, now_ms, string};
 use crate::offsets::{Committed, Key, Offsets};
@@ -67,6 +67,8 @@ struct Inner {
     /// Groups that have, or recently had, members.
     live: HashMap<String, Group>,
     offsets: Offsets,
+    /// Offsets in open transactions: by group, then by transactional id.
+    pending: HashMap<String, HashMap<String, BTreeSet<Key>>>,
     wake_at: Option<Instant>,
     opened: Instant,
 }
@@ -75,7 +77,13 @@ impl Groups {
     pub fn open(dir: &Path, settings: Settings, catalog: &Catalog) -> anyhow::Result<Self> {
         let offsets = Offsets::open(dir, |id| catalog.by_id(id).is_some())?;
         info!("loaded the offsets of {} groups", offsets.groups().len());
-        let inner = Inner { live: HashMap::new(), offsets, wake_at: None, opened: Instant::now() };
+        let inner = Inner {
+            live: HashMap::new(),
+            offsets,
+            pending: HashMap::new(),
+            wake_at: None,
+            opened: Instant::now(),
+        };
         Ok(Self { settings, inner: Mutex::new(inner), rescheduled: Notify::new() })
     }
 
@@ -100,6 +108,61 @@ impl Groups {
             self.rescheduled.notify_one();
         }
         Some(result)
+    }
+
+    /// Whether the sender may commit offsets for the group in a transaction.
+    pub(crate) fn check_transactional_commit(&self, r: &TxnOffsetCommitRequest) -> Result<(), ResponseError> {
+        let generation = r.generation_id_or_member_epoch;
+        match self.lock().live.get_mut(r.group_id.as_str()) {
+            Some(g) => {
+                let instance = r.group_instance_id.as_ref();
+                g.check_transactional_commit(&r.member_id, instance, generation, Instant::now())
+            }
+            None if generation < 0 => Ok(()),
+            None => Err(ResponseError::IllegalGeneration),
+        }
+    }
+
+    /// Notes that a transaction will commit these offsets unless it is aborted.
+    pub(crate) fn add_pending(&self, transaction: &str, group: &str, keys: impl Iterator<Item = Key>) {
+        let mut inner = self.lock();
+        let group = inner.pending.entry(group.to_owned()).or_default();
+        group.entry(transaction.to_owned()).or_default().extend(keys);
+    }
+
+    /// Commits or drops a transaction's offsets. `done` runs before anyone can see
+    /// the result, or change it.
+    pub(crate) fn end_transaction(
+        &self,
+        transaction: &str,
+        offsets: BTreeMap<String, Vec<(Key, Committed)>>,
+        commit: bool,
+        done: impl FnOnce() -> Result<(), ResponseError>,
+    ) -> Result<(), ResponseError> {
+        if offsets.is_empty() {
+            return done();
+        }
+        let mut inner = self.lock();
+        let groups: Vec<_> = offsets.keys().cloned().collect();
+        for (group, mut offsets) in offsets.into_iter().filter(|_| commit) {
+            // Somebody may have committed outside of the transaction since.
+            let known = inner.offsets.groups().get(&group);
+            offsets.retain(|(key, new)| known.and_then(|k| k.get(key)).is_none_or(|k| k.time <= new.time));
+            inner.offsets.commit(&group, offsets).map_err(|e| {
+                error!("storing offsets of group {group}: {e:#}");
+                ResponseError::CoordinatorNotAvailable
+            })?;
+        }
+        done()?;
+        for group in groups {
+            if let Some(pending) = inner.pending.get_mut(&group) {
+                pending.remove(transaction);
+                if pending.is_empty() {
+                    inner.pending.remove(&group);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn forget_topic(&self, id: Uuid) {
@@ -165,6 +228,24 @@ impl Inner {
     }
 }
 
+/// What to store for one partition of a commit request.
+pub(crate) fn offset_to_commit(
+    topic: &Topic,
+    partition: i32,
+    offset: i64,
+    leader_epoch: i32,
+    metadata: Option<&StrBytes>,
+    time: i64,
+) -> Result<(Key, Committed), ResponseError> {
+    topic.partition(partition).ok_or(ResponseError::UnknownTopicOrPartition)?;
+    let metadata = metadata.map_or("", |m| m.as_str());
+    if metadata.len() > MAX_METADATA {
+        return Err(ResponseError::OffsetMetadataTooLarge);
+    }
+    let committed = Committed { offset, leader_epoch, metadata: metadata.to_owned(), time, expires: None };
+    Ok(((topic.id, partition), committed))
+}
+
 impl Broker {
     /// Removes silent members, ends rebalances and expires offsets. Never returns.
     pub async fn run_group_timers(&self) {
@@ -192,9 +273,12 @@ impl Broker {
         version: i16,
     ) -> FindCoordinatorResponse {
         const GROUP: i8 = 0;
-        // Transactions are milestone 3; share groups are not planned.
-        let result = if r.key_type == GROUP { Ok(()) } else { Err(ResponseError::InvalidRequest) };
-        let message = result.err().map(|_| StrBytes::from_static_str("Only group coordinators exist."));
+        const TRANSACTION: i8 = 1;
+        // Share groups are not planned.
+        let known = [GROUP, TRANSACTION].contains(&r.key_type);
+        let result = if known { Ok(()) } else { Err(ResponseError::InvalidRequest) };
+        let message =
+            result.err().map(|_| StrBytes::from_static_str("Only group and transaction coordinators exist."));
         let (node, host, port) = match result {
             Ok(()) => (self.node_id, string(&self.advertised_host), self.advertised_port.into()),
             Err(_) => (-1, StrBytes::default(), -1),
@@ -300,20 +384,15 @@ impl Broker {
                 let partitions = t.partitions.into_iter().map(|p| {
                     let result = (|| {
                         allowed?;
-                        let topic = topic.as_ref().map_err(|e| *e)?;
-                        topic.partition(p.partition_index).ok_or(ResponseError::UnknownTopicOrPartition)?;
-                        let metadata = p.committed_metadata.as_ref().map_or("", |m| m.as_str());
-                        if metadata.len() > MAX_METADATA {
-                            return Err(ResponseError::OffsetMetadataTooLarge);
-                        }
-                        let committed = Committed {
-                            offset: p.committed_offset,
-                            leader_epoch: p.committed_leader_epoch,
-                            metadata: metadata.to_owned(),
+                        let (key, committed) = offset_to_commit(
+                            topic.as_ref().map_err(|e| *e)?,
+                            p.partition_index,
+                            p.committed_offset,
+                            p.committed_leader_epoch,
+                            p.committed_metadata.as_ref(),
                             time,
-                            expires,
-                        };
-                        accepted.push(((topic.id, p.partition_index), committed));
+                        )?;
+                        accepted.push((key, Committed { expires, ..committed }));
                         Ok(())
                     })();
                     OffsetCommitResponsePartition::default()
@@ -343,7 +422,7 @@ impl Broker {
                 let wanted = g.topics.map(|topics| {
                     topics.into_iter().map(|t| (t.name, t.topic_id, t.partition_indexes)).collect()
                 });
-                let topics = self.committed(&g.group_id, wanted, version);
+                let topics = self.committed(&g.group_id, wanted, r.require_stable, version);
                 OffsetFetchResponseGroup::default().with_group_id(g.group_id).with_topics(topics)
             });
             return OffsetFetchResponse::default().with_groups(groups.collect());
@@ -352,7 +431,7 @@ impl Broker {
         let wanted = r
             .topics
             .map(|topics| topics.into_iter().map(|t| (t.name, Uuid::nil(), t.partition_indexes)).collect());
-        let topics = self.committed(&r.group_id, wanted, version).into_iter().map(|t| {
+        let topics = self.committed(&r.group_id, wanted, r.require_stable, version).into_iter().map(|t| {
             let partitions = t.partitions.into_iter().map(|p| {
                 OffsetFetchResponsePartition::default()
                     .with_partition_index(p.partition_index)
@@ -366,16 +445,20 @@ impl Broker {
         OffsetFetchResponse::default().with_topics(topics.collect())
     }
 
-    /// Looks up the offsets of some partitions, or of all that have any.
+    /// Looks up the offsets of some partitions, or of all that have any. With
+    /// `stable`, refuses those that an open transaction may be about to change.
     fn committed(
         &self,
         group: &str,
         wanted: Option<Vec<(TopicName, Uuid, Vec<i32>)>>,
+        stable: bool,
         version: i16,
     ) -> Vec<OffsetFetchResponseTopics> {
         let by_id = version >= 10;
         let inner = self.groups.lock();
         let offsets = inner.offsets.groups().get(group);
+        let pending = inner.pending.get(group).filter(|_| stable);
+        let is_pending = |key: &Key| pending.is_some_and(|p| p.values().any(|keys| keys.contains(key)));
         let wanted = wanted.unwrap_or_else(|| {
             let mut all: BTreeMap<Uuid, Vec<i32>> = BTreeMap::new();
             for (topic, partition) in offsets.into_iter().flat_map(BTreeMap::keys) {
@@ -393,6 +476,12 @@ impl Broker {
                 let response = OffsetFetchResponsePartitions::default()
                     .with_partition_index(index)
                     .with_metadata(Some(StrBytes::default()));
+                if topic.as_ref().is_ok_and(|t| is_pending(&(t.id, index))) {
+                    return response
+                        .with_committed_offset(-1)
+                        .with_committed_leader_epoch(-1)
+                        .with_error_code(ResponseError::UnstableOffsetCommit.code());
+                }
                 let found = topic.as_ref().ok().and_then(|t| offsets?.get(&(t.id, index)));
                 match found {
                     Some(c) => response

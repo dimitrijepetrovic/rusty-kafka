@@ -9,6 +9,7 @@ use rusty_kafka::config::TopicSettings;
 use rusty_kafka::groups::{Groups, Settings};
 use rusty_kafka::handlers::Broker;
 use rusty_kafka::server;
+use rusty_kafka::transactions::Transactions;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::{info, warn};
@@ -55,6 +56,9 @@ struct Args {
     /// How often to look for topics to compact
     #[arg(long, default_value_t = 15_000, value_parser = clap::value_parser!(u32).range(1..))]
     compaction_check_interval_ms: u32,
+    /// How often to look for transactions that have exceeded their timeout
+    #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u32).range(1..))]
+    transaction_check_interval_ms: u32,
     /// How long a new consumer group waits for more members before it starts
     #[arg(long, default_value_t = 3000)]
     group_initial_rebalance_delay_ms: u32,
@@ -99,12 +103,14 @@ async fn main() -> anyhow::Result<()> {
     let broker = Arc::new(Broker {
         catalog,
         groups,
+        transactions: Transactions::open(&args.data_dir)?,
         node_id: args.node_id,
         advertised_host: host.trim_matches(['[', ']']).to_owned(),
         advertised_port,
         auto_create_topics: args.auto_create_topics,
         retention_check_interval: Duration::from_millis(args.retention_check_interval_ms.into()),
         compaction_check_interval: Duration::from_millis(args.compaction_check_interval_ms.into()),
+        transaction_check_interval: Duration::from_millis(args.transaction_check_interval_ms.into()),
     });
 
     // Handlers first: a signal arriving during startup must not be lost.
@@ -122,6 +128,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::task::block_in_place(|| {
         broker.catalog.sync();
         broker.groups.sync();
+        broker.transactions.sync();
     });
     Ok(())
 }

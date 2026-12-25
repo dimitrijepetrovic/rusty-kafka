@@ -20,8 +20,16 @@
 //!
 //! Compaction leaves gaps between offsets. `compaction.json` says up to where, and
 //! beyond that a gap still means that something is missing.
+//!
+//! Records of a transaction are stored as they arrive, and a marker follows when
+//! it ends. Until then nobody who reads only committed data gets past its first
+//! record; the offset of the oldest such record is the last stable offset. What
+//! was aborted stays in the log, and fetches of committed data come with a list
+//! of what to skip. All that is rebuilt at startup too, from data and markers.
+//! Compaction does the skipping for good, so below where it has been nothing is
+//! aborted, and markers there are of no more use.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IoSlice, Read, Write};
 use std::os::unix::fs::FileExt;
@@ -39,9 +47,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
-use crate::batch::{BatchHeader, HEADER_LEN};
+use crate::batch::{self, BatchHeader, HEADER_LEN};
 use crate::catalog::replace_file;
-use crate::compact::{self, MAX_KEYS, Newest, Rules, Source, Stopped};
+use crate::compact::{self, Aborted, MAX_KEYS, Newest, Rules, Source, Stopped};
 use crate::config::TopicSettings;
 use crate::pool::Pool;
 
@@ -154,7 +162,13 @@ impl Segment {
     }
 
     fn read_from(&self, entry: Option<&IndexEntry>, offset: i64) -> ReadPlan {
-        ReadPlan { file: Arc::clone(&self.file), offset, pos: entry.map_or(0, |e| e.pos), end: self.size }
+        ReadPlan {
+            file: Arc::clone(&self.file),
+            offset,
+            pos: entry.map_or(0, |e| e.pos),
+            end: self.size,
+            until: i64::MAX,
+        }
     }
 }
 
@@ -168,6 +182,30 @@ struct Producer {
     /// First sequence, last sequence and base offset of recent batches.
     recent: VecDeque<(i32, i32, i64)>,
     last_timestamp: i64,
+    /// Where its open transaction starts.
+    open_from: Option<i64>,
+    /// Whether any of its transactions has ended here.
+    has_ended: bool,
+}
+
+/// What `DescribeProducers` tells about a producer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProducerInfo {
+    pub id: i64,
+    pub epoch: i16,
+    /// -1 if there is none in this epoch.
+    pub last_sequence: i32,
+    pub last_timestamp: i64,
+    pub open_from: Option<i64>,
+    pub has_ended: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AbortedTransaction {
+    pub producer_id: i64,
+    pub first_offset: i64,
+    /// Offset of the marker that ended it.
+    pub marker: i64,
 }
 
 enum Sequence {
@@ -177,16 +215,25 @@ enum Sequence {
 }
 
 #[derive(Default)]
-struct Producers(HashMap<i64, Producer>);
+struct Producers {
+    known: HashMap<i64, Producer>,
+    /// First offsets of open transactions.
+    open: BTreeSet<i64>,
+    /// In the order they ended.
+    aborted: VecDeque<AbortedTransaction>,
+}
 
 impl Producers {
     fn check(&self, batch: &BatchHeader) -> Result<Sequence, ResponseError> {
         // An unknown producer may start anywhere: its history may have expired.
-        let Some(known) = self.0.get(&batch.producer_id) else {
+        let Some(known) = self.known.get(&batch.producer_id) else {
             return Ok(Sequence::Next);
         };
         if batch.producer_epoch < known.epoch {
             return Err(ResponseError::InvalidProducerEpoch);
+        }
+        if known.open_from.is_some() && !batch.is_transactional() {
+            return Err(ResponseError::InvalidTxnState);
         }
         if batch.producer_epoch > known.epoch {
             return if batch.base_sequence == 0 {
@@ -208,11 +255,13 @@ impl Producers {
         }
     }
 
-    fn record(&mut self, batch: &BatchHeader) {
+    /// Accounts for a batch of data. `settled` if it is known not to be part of an
+    /// open or aborted transaction.
+    fn record(&mut self, batch: &BatchHeader, settled: bool) {
         if batch.producer_id < 0 {
             return;
         }
-        let known = self.0.entry(batch.producer_id).or_default();
+        let known = self.known.entry(batch.producer_id).or_default();
         if known.epoch != batch.producer_epoch {
             known.epoch = batch.producer_epoch;
             known.recent.clear();
@@ -222,6 +271,39 @@ impl Producers {
         }
         known.recent.push_back((batch.base_sequence, batch.last_sequence(), batch.base_offset));
         known.last_timestamp = known.last_timestamp.max(batch.max_timestamp);
+        if batch.is_transactional() && !settled && known.open_from.is_none() {
+            known.open_from = Some(batch.base_offset);
+            self.open.insert(batch.base_offset);
+        }
+    }
+
+    /// Accounts for a marker.
+    fn end(&mut self, marker: &BatchHeader, commit: bool) {
+        // If nothing else is known of the producer, its data is gone or there never
+        // was any. The next batch may have any sequence number then.
+        let Some(known) = self.known.get_mut(&marker.producer_id) else { return };
+        if marker.producer_epoch > known.epoch {
+            known.epoch = marker.producer_epoch;
+            known.recent.clear();
+        }
+        known.last_timestamp = known.last_timestamp.max(marker.max_timestamp);
+        known.has_ended = true;
+        if let Some(first_offset) = known.open_from.take() {
+            self.open.remove(&first_offset);
+            if !commit {
+                self.aborted.push_back(AbortedTransaction {
+                    producer_id: marker.producer_id,
+                    first_offset,
+                    marker: marker.base_offset,
+                });
+            }
+        }
+    }
+
+    /// Forgets transactions that ended before `offset`.
+    fn prune_aborted(&mut self, offset: i64) {
+        let count = self.aborted.partition_point(|a| a.marker < offset);
+        self.aborted.drain(..count);
     }
 }
 
@@ -245,6 +327,8 @@ struct ReadPlan {
     offset: i64,
     pos: u64,
     end: u64,
+    /// Batches from this offset on are not to be read.
+    until: i64,
 }
 
 impl ReadPlan {
@@ -276,9 +360,13 @@ impl ReadPlan {
                 }
                 continue;
             };
+            if first.base_offset >= self.until {
+                return Ok(Bytes::new());
+            }
             let mut end = start;
             while let Some(b) = buf.get(end..).and_then(BatchHeader::parse) {
-                if end + b.size > buf.len() || end + b.size - start > max_bytes {
+                if end + b.size > buf.len() || end + b.size - start > max_bytes || b.base_offset >= self.until
+                {
                     break;
                 }
                 end += b.size;
@@ -360,7 +448,7 @@ impl Log {
             let file = OpenOptions::new().read(true).append(true).open(&path)?;
             let len = file.metadata()?.len();
             let mut segment = Segment::new(path, file, base);
-            scan(&mut segment, len, may_be_torn, compaction.gaps_until, &mut next_offset, &mut producers)?;
+            scan(&mut segment, len, may_be_torn, compaction, &mut next_offset, &mut producers)?;
             let torn = segment.size < len;
             if torn {
                 if !may_be_torn {
@@ -401,6 +489,28 @@ impl Log {
         self.next_offset
     }
 
+    /// Everything below this has been committed or aborted.
+    pub fn last_stable_offset(&self) -> i64 {
+        self.producers.open.first().map_or(self.next_offset, |&first| first.max(self.start_offset()))
+    }
+
+    pub fn producers(&self) -> Vec<ProducerInfo> {
+        let info = |(&id, p): (&i64, &Producer)| ProducerInfo {
+            id,
+            epoch: p.epoch,
+            last_sequence: p.recent.back().map_or(-1, |r| r.1),
+            last_timestamp: p.last_timestamp,
+            open_from: p.open_from,
+            has_ended: p.has_ended,
+        };
+        self.producers.known.iter().map(info).collect()
+    }
+
+    /// Whether the producer has records here whose fate is undecided.
+    pub fn has_open_transaction(&self, producer_id: i64) -> bool {
+        self.producers.known.get(&producer_id).is_some_and(|p| p.open_from.is_some())
+    }
+
     pub fn set_limits(&mut self, limits: Limits) {
         self.limits = limits;
     }
@@ -415,13 +525,29 @@ impl Log {
         {
             return Ok(offset);
         }
-        self.write(records, header).map_err(|e| {
-            error!("{}: append failed: {e}", self.dir.display());
-            ResponseError::KafkaStorageError
-        })
+        let stored = self.write(records, header).map_err(|e| self.append_failed(e))?;
+        self.producers.record(&stored, false);
+        Ok(stored.base_offset)
     }
 
-    fn write(&mut self, records: &[u8], header: &BatchHeader) -> io::Result<i64> {
+    fn append_failed(&self, e: io::Error) -> ResponseError {
+        error!("{}: append failed: {e}", self.dir.display());
+        ResponseError::KafkaStorageError
+    }
+
+    /// Ends the producer's transaction.
+    fn append_marker(&mut self, id: i64, epoch: i16, commit: bool, now_ms: i64) -> Result<(), ResponseError> {
+        if self.failed {
+            return Err(ResponseError::KafkaStorageError);
+        }
+        let (header, records) = batch::marker(id, epoch, commit, now_ms);
+        let stored = self.write(&records, &header).map_err(|e| self.append_failed(e))?;
+        self.producers.end(&stored, commit);
+        Ok(())
+    }
+
+    /// Returns the header as stored. Telling `producers` is up to the caller.
+    fn write(&mut self, records: &[u8], header: &BatchHeader) -> io::Result<BatchHeader> {
         let active = self.active();
         // Without timestamps there is no telling how old a segment is.
         let old = active.first_timestamp >= 0
@@ -446,9 +572,8 @@ impl Log {
             return Err(e);
         }
         active.push(&header);
-        self.producers.record(&header);
         self.next_offset = header.last_offset() + 1;
-        Ok(header.base_offset)
+        Ok(header)
     }
 
     fn active(&self) -> &Segment {
@@ -462,7 +587,9 @@ impl Log {
         let file = Arc::clone(&self.active().file);
         self.syncing = Some(std::thread::spawn(move || file.sync_data()));
         self.segments.push(next);
-        self.producers.0.retain(|_, p| now_ms - p.last_timestamp < PRODUCER_EXPIRY_MS);
+        self.producers
+            .known
+            .retain(|_, p| p.open_from.is_some() || now_ms - p.last_timestamp < PRODUCER_EXPIRY_MS);
         Ok(())
     }
 
@@ -481,12 +608,18 @@ impl Log {
         self.active().file.sync_data()
     }
 
-    fn plan_read(&self, offset: i64) -> Result<Option<ReadPlan>, ResponseError> {
+    /// With `committed`, only up to the last stable offset. Also returns aborted
+    /// transactions that may overlap with what the plan finds.
+    fn plan_read(&self, offset: i64, committed: bool) -> Result<Option<Planned>, ResponseError> {
         if self.failed {
             return Err(ResponseError::KafkaStorageError);
         }
         if offset < self.start_offset() || offset > self.next_offset {
             return Err(ResponseError::OffsetOutOfRange);
+        }
+        let until = if committed { self.last_stable_offset() } else { self.next_offset };
+        if offset >= until {
+            return Ok(None);
         }
         // Compaction may have removed everything from here to the end of a segment.
         let from = self.segments.partition_point(|s| s.base_offset <= offset) - 1;
@@ -495,7 +628,18 @@ impl Log {
             return Ok(None);
         };
         let entry = segment.index.partition_point(|e| e.offset <= offset).saturating_sub(1);
-        Ok(Some(segment.read_from(segment.index.get(entry), offset)))
+        let mut plan = segment.read_from(segment.index.get(entry), offset);
+        let mut aborted = Vec::new();
+        if committed {
+            plan.until = until;
+            if let Some(beyond) = segment.index.get(segment.index.partition_point(|e| e.offset < until)) {
+                plan.end = beyond.pos;
+            }
+            let ended = self.producers.aborted.partition_point(|a| a.marker < offset);
+            let candidates = self.producers.aborted.range(ended..);
+            aborted.extend(candidates.filter(|a| a.first_offset <= segment.last_offset));
+        }
+        Ok(Some((plan, aborted)))
     }
 
     /// Where to look for the first record at or after `timestamp`: a place in every
@@ -537,7 +681,9 @@ impl Log {
             // The next offset lives on in the name of the new segment.
             self.roll(now_ms)?;
         }
-        Ok(self.segments.drain(..count).collect())
+        let expired = self.segments.drain(..count).collect();
+        self.producers.prune_aborted(self.start_offset());
+        Ok(expired)
     }
 
     /// Whether compaction is due and, if so, what it has to look at.
@@ -547,7 +693,10 @@ impl Log {
         }
         let finished = &self.segments[..self.segments.len() - 1];
         let lag = settings.min_compaction_lag_ms;
-        let settled = |s: &&Segment| lag == 0 || s.max_timestamp <= now_ms.saturating_sub(lag);
+        let stable = self.last_stable_offset();
+        let settled = |s: &&Segment| {
+            s.last_offset < stable && (lag == 0 || s.max_timestamp <= now_ms.saturating_sub(lag))
+        };
         let count = finished.iter().take_while(settled).count();
         let to = self.segments[count].base_offset;
         let from = self.compaction.clean_until.max(self.start_offset());
@@ -568,8 +717,9 @@ impl Log {
             .map(|s| Source { base_offset: s.base_offset, path: s.path.clone(), size: s.size })
             .collect();
         let last_batches =
-            self.producers.0.iter().filter_map(|(id, p)| Some((*id, p.recent.back()?.2))).collect();
-        Some(Plan { sources, from, to, last_batches, segment_bytes: self.limits.segment_bytes })
+            self.producers.known.iter().filter_map(|(id, p)| Some((*id, p.recent.back()?.2))).collect();
+        let aborted = Aborted::new(self.producers.aborted.iter());
+        Some(Plan { sources, from, to, last_batches, aborted, segment_bytes: self.limits.segment_bytes })
     }
 
     /// Puts `new` in the place of the segments from its first offset to `end`.
@@ -580,6 +730,8 @@ impl Log {
     }
 }
 
+type Planned = (ReadPlan, Vec<AbortedTransaction>);
+
 struct Plan {
     sources: Vec<Source>,
     /// First offset that may repeat an earlier key.
@@ -587,6 +739,7 @@ struct Plan {
     /// Where the segments that must be left alone begin.
     to: i64,
     last_batches: HashMap<i64, i64>,
+    aborted: Aborted,
     segment_bytes: u64,
 }
 
@@ -641,7 +794,7 @@ fn scan(
     segment: &mut Segment,
     len: u64,
     verify: bool,
-    gaps_until: i64,
+    compaction: Compaction,
     next_offset: &mut i64,
     producers: &mut Producers,
 ) -> io::Result<()> {
@@ -653,21 +806,31 @@ fn scan(
         reader.read_exact(&mut batch)?;
         let Some(header) = BatchHeader::parse(&batch) else { break };
         let follows = header.base_offset == *next_offset
-            || (header.base_offset > *next_offset && header.base_offset <= gaps_until);
+            || (header.base_offset > *next_offset && header.base_offset <= compaction.gaps_until);
         if !follows || header.size as u64 > len - segment.size {
             break;
         }
-        if verify {
+        let mut commits = None;
+        if verify || header.is_control() {
             batch.resize(header.size, 0);
             reader.read_exact(&mut batch[HEADER_LEN..])?;
             if !header.crc_matches(&batch) {
                 break;
             }
+            if header.is_control() {
+                commits = header.commits(&Bytes::copy_from_slice(&batch));
+            }
         } else {
             reader.seek_relative((header.size - HEADER_LEN) as i64)?;
         }
         segment.push(&header);
-        producers.record(&header);
+        if header.is_control() {
+            if let Some(commit) = commits {
+                producers.end(&header, commit);
+            }
+        } else {
+            producers.record(&header, header.base_offset < compaction.clean_until);
+        }
         *next_offset = header.last_offset() + 1;
     }
     Ok(())
@@ -706,6 +869,9 @@ pub struct Fetched {
     pub records: Bytes,
     pub start_offset: i64,
     pub end_offset: i64,
+    pub last_stable_offset: i64,
+    /// Transactions with data among the records, if only committed data counts.
+    pub aborted: Vec<AbortedTransaction>,
 }
 
 impl Partition {
@@ -724,9 +890,20 @@ impl Partition {
 
     pub fn append(&self, records: &[u8], header: &BatchHeader) -> Result<i64, ResponseError> {
         let offset = self.log().append(records, header)?;
+        self.wake();
+        Ok(offset)
+    }
+
+    /// Ends the producer's transaction in this partition.
+    pub fn append_marker(&self, id: i64, epoch: i16, commit: bool, now_ms: i64) -> Result<(), ResponseError> {
+        self.log().append_marker(id, epoch, commit, now_ms)?;
+        self.wake();
+        Ok(())
+    }
+
+    fn wake(&self) {
         let waiters = std::mem::take(&mut *self.waiters.lock().expect("waiters lock"));
         waiters.iter().filter_map(Weak::upgrade).for_each(|w| w.notify_one());
-        Ok(offset)
     }
 
     /// Notifies `waiter` once, at the next append.
@@ -737,16 +914,33 @@ impl Partition {
         waiters.push(Arc::downgrade(waiter));
     }
 
-    pub fn fetch(&self, offset: i64, max_bytes: usize, at_least_one: bool) -> Result<Fetched, ResponseError> {
-        let (plan, start_offset, end_offset) = {
+    /// With `committed`, stops at the first record that may still be aborted.
+    pub fn fetch(
+        &self,
+        offset: i64,
+        max_bytes: usize,
+        at_least_one: bool,
+        committed: bool,
+    ) -> Result<Fetched, ResponseError> {
+        let (plan, start_offset, end_offset, last_stable_offset) = {
             let log = self.log();
-            (log.plan_read(offset)?, log.start_offset(), log.end_offset())
+            let plan = log.plan_read(offset, committed)?;
+            (plan, log.start_offset(), log.end_offset(), log.last_stable_offset())
         };
-        let records = match plan {
-            None => Bytes::new(),
-            Some(plan) => plan.read(max_bytes, at_least_one).map_err(storage_error)?,
-        };
-        Ok(Fetched { records, start_offset, end_offset })
+        let (mut records, mut aborted) = (Bytes::new(), Vec::new());
+        if let Some((plan, candidates)) = plan {
+            records = plan.read(max_bytes, at_least_one).map_err(storage_error)?;
+            aborted = candidates;
+        }
+        if !aborted.is_empty() {
+            let (mut pos, mut last) = (0, -1);
+            while let Some(b) = records.get(pos..).and_then(BatchHeader::parse) {
+                last = b.last_offset();
+                pos += b.size;
+            }
+            aborted.retain(|a| a.first_offset <= last);
+        }
+        Ok(Fetched { records, start_offset, end_offset, last_stable_offset, aborted })
     }
 
     /// Offset and timestamp of the first record at or after `timestamp`.
@@ -836,12 +1030,14 @@ impl Partition {
             (log.dir.clone(), log.compaction)
         };
         let Some(plan) = self.log().plan_compaction(settings, now_ms) else { return Ok(()) };
-        let newest = Newest::find(&plan.sources, plan.from, plan.to, max_keys, &self.stop)?;
+        let newest = Newest::find(&plan.sources, plan.from, plan.to, &plan.aborted, max_keys, &self.stop)?;
         let rules = Rules {
             newest: &newest,
             now_ms,
             delete_retention_ms: settings.delete_retention_ms,
             last_batches: &plan.last_batches,
+            aborted: &plan.aborted,
+            clean_until: before.clean_until,
         };
         // Must be on disk before the first gap is.
         let during = Compaction { gaps_until: before.gaps_until.max(plan.to), ..before };
@@ -868,7 +1064,13 @@ impl Partition {
         }
         let after = Compaction { clean_until: newest.end, ..during };
         save_compaction(&dir, after)?;
-        self.log().compaction = after;
+        {
+            let mut log = self.log();
+            log.compaction = after;
+            // The next pass may remove their markers. Without those, a consumer
+            // would skip everything the producer has written since.
+            log.producers.prune_aborted(after.clean_until);
+        }
         let old: u64 = sources.iter().map(|s| s.size).sum();
         let log = self.log();
         let new: u64 = log.segments.iter().filter(|s| s.base_offset < newest.end).map(|s| s.size).sum();
@@ -997,12 +1199,12 @@ mod tests {
         assert!(segment_files(&dir).len() > 3);
         let check = |p: &Partition| {
             for offset in 0..300 {
-                let got = values(p.fetch(offset, 1, true).unwrap().records);
+                let got = values(p.fetch(offset, 1, true, false).unwrap().records);
                 assert!(got.iter().any(|(o, v)| *o == offset && *v == format!("v{}", offset / 3)));
             }
-            assert!(p.fetch(300, 100, true).unwrap().records.is_empty());
-            assert_eq!(p.fetch(301, 100, true).err(), Some(ResponseError::OffsetOutOfRange));
-            assert_eq!(p.fetch(-1, 100, true).err(), Some(ResponseError::OffsetOutOfRange));
+            assert!(p.fetch(300, 100, true, false).unwrap().records.is_empty());
+            assert_eq!(p.fetch(301, 100, true, false).err(), Some(ResponseError::OffsetOutOfRange));
+            assert_eq!(p.fetch(-1, 100, true, false).err(), Some(ResponseError::OffsetOutOfRange));
         };
         check(&p);
         drop(p);
@@ -1019,14 +1221,14 @@ mod tests {
         for _ in 0..10 {
             append(&p, &b).unwrap();
         }
-        let len = |max, one| p.fetch(0, max, one).unwrap().records.len();
+        let len = |max, one| p.fetch(0, max, one, false).unwrap().records.len();
         assert_eq!(len(b.len() * 3 + 1, false), b.len() * 3);
         assert_eq!(len(1, false), 0);
         assert_eq!(len(1, true), b.len());
         // A first batch bigger than the whole chunk that was read.
         let big = "y".repeat(100_000);
         append(&p, &batch(&[&big], 1, None)).unwrap();
-        assert_eq!(values(p.fetch(10, 1, true).unwrap().records), [(10, big)]);
+        assert_eq!(values(p.fetch(10, 1, true, false).unwrap().records), [(10, big)]);
     }
 
     #[test]
@@ -1067,7 +1269,7 @@ mod tests {
             let p = Partition::new(Log::open(&dir, limits(2000)).unwrap());
             assert_eq!(p.log().end_offset(), expected, "{damage}");
             assert_eq!(append(&p, &batch(&["new"], 1, None)).unwrap(), expected);
-            assert_eq!(values(p.fetch(expected, 1, true).unwrap().records)[0].1, "new");
+            assert_eq!(values(p.fetch(expected, 1, true, false).unwrap().records)[0].1, "new");
         }
     }
 
@@ -1182,7 +1384,7 @@ mod tests {
         let mut rows = Vec::new();
         let mut offset = p.log().start_offset();
         loop {
-            let mut data = p.fetch(offset, 500, true).unwrap().records;
+            let mut data = p.fetch(offset, 500, true, false).unwrap().records;
             let Some(first) = BatchHeader::parse(&data) else { return rows };
             assert!(first.last_offset() >= offset);
             while let Some(header) = BatchHeader::parse(&data) {
@@ -1258,7 +1460,7 @@ mod tests {
                 let next = expected.iter().find(|r| r.0 >= offset).unwrap();
                 let mut from = offset;
                 let found = loop {
-                    let mut data = p.fetch(from, 1, true).unwrap().records;
+                    let mut data = p.fetch(from, 1, true, false).unwrap().records;
                     let last = BatchHeader::parse(&data).unwrap().last_offset();
                     let set = RecordBatchDecoder::decode(&mut data).unwrap();
                     if let Some(r) = set.records.iter().find(|r| r.offset >= offset) {
@@ -1485,15 +1687,15 @@ mod tests {
         let never = TopicSettings { delete: false, ..settings(1, 1) };
         assert_eq!(p.apply_retention(&never, 9000).unwrap(), 0);
 
-        let reader = p.log().plan_read(0).unwrap().unwrap();
+        let (reader, _) = p.log().plan_read(0, false).unwrap().unwrap();
         let newest: Vec<_> = p.log().segments.iter().map(|s| s.max_timestamp).collect();
         // The second segment's newest record is just within the limit.
         assert_eq!(p.apply_retention(&settings(1000, -1), newest[1] + 1000).unwrap(), 1);
         assert_eq!(values(reader.read(1, true).unwrap())[0].0, 0, "a reader that had already started");
         let start = p.log().start_offset();
         assert!(start > 0);
-        assert_eq!(p.fetch(0, 1, true).err(), Some(ResponseError::OffsetOutOfRange));
-        assert_eq!(values(p.fetch(start, 1, true).unwrap().records)[0].0, start);
+        assert_eq!(p.fetch(0, 1, true, false).err(), Some(ResponseError::OffsetOutOfRange));
+        assert_eq!(values(p.fetch(start, 1, true, false).unwrap().records)[0].0, start);
 
         let total = |p: &Partition| p.log().segments.iter().map(|s| s.size).sum::<u64>();
         assert!(total(&p) > 4000);
@@ -1522,6 +1724,213 @@ mod tests {
         for (timestamp, segments) in [(1000, 1), (1100, 1), (1101, 2), (1150, 2), (1202, 3)] {
             append(&p, &batch(&["x"], timestamp, None)).unwrap();
             assert_eq!(p.log().segments.len(), segments, "at {timestamp}");
+        }
+    }
+
+    /// Marks a batch as part of a transaction, in the given epoch.
+    fn transactional(b: &Bytes, epoch: i16) -> Bytes {
+        let mut b = b.to_vec();
+        b[22] |= 0x10;
+        b[51..53].copy_from_slice(&epoch.to_be_bytes());
+        let crc = crc32c::crc32c(&b[21..]);
+        b[17..21].copy_from_slice(&crc.to_be_bytes());
+        b.into()
+    }
+
+    /// Reads as a consumer of committed data does. Returns the end as well.
+    fn committed_rows(p: &Partition, mut offset: i64) -> (Vec<(i64, String, Option<String>)>, i64) {
+        let text = |b: Bytes| String::from_utf8(b.to_vec()).unwrap();
+        let mut rows = Vec::new();
+        loop {
+            let f = p.fetch(offset, 300, true, true).unwrap();
+            let mut data = f.records;
+            if data.is_empty() {
+                return (rows, f.last_stable_offset);
+            }
+            let mut aborted = std::collections::HashSet::new();
+            // As the Java client does it: each is taken once, when its start is reached.
+            let mut listed: Vec<_> = f.aborted.iter().map(|a| (a.first_offset, a.producer_id)).collect();
+            listed.sort_unstable_by(|a, b| b.cmp(a));
+            while let Some(header) = BatchHeader::parse(&data) {
+                let mut batch = data.split_to(header.size);
+                assert!(header.base_offset < f.last_stable_offset);
+                while let Some((_, id)) = listed.pop_if(|a| a.0 <= header.last_offset()) {
+                    aborted.insert(id);
+                }
+                if header.is_control() {
+                    if header.commits(&batch) == Some(false) {
+                        aborted.remove(&header.producer_id);
+                    }
+                } else if !(header.is_transactional() && aborted.contains(&header.producer_id)) {
+                    for r in RecordBatchDecoder::decode(&mut batch).unwrap().records {
+                        if r.offset >= offset {
+                            rows.push((r.offset, text(r.key.unwrap()), r.value.map(text)));
+                        }
+                    }
+                }
+                offset = header.last_offset() + 1;
+            }
+        }
+    }
+
+    #[test]
+    fn open_and_aborted_transactions_are_hidden() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("0");
+        let p = Partition::new(Log::create(&dir, limits(200)).unwrap());
+        let send = |p: &Partition, id, epoch, sequence, value| {
+            let b = keyed(&[("k", Some(value))], 1000, (id, sequence), Compression::None);
+            append(p, &transactional(&b, epoch))
+        };
+        send(&p, 1, 0, 0, "a1").unwrap();
+        send(&p, 2, 0, 0, "b1").unwrap();
+        send(&p, 1, 0, 1, "a2").unwrap();
+        let plain = keyed(&[("k", Some("plain"))], 1000, (1, 2), Compression::None);
+        assert_eq!(append(&p, &plain), Err(ResponseError::InvalidTxnState));
+        p.append_marker(2, 1, true, 1000).unwrap();
+        let seen = |p: &Partition| {
+            let start = p.log().start_offset();
+            let (rows, end) = committed_rows(p, start);
+            (rows.into_iter().map(|r| r.2.unwrap()).collect::<Vec<_>>(), end)
+        };
+        assert_eq!(seen(&p), (vec![], 0));
+        p.append_marker(1, 1, false, 1000).unwrap();
+        assert_eq!(send(&p, 1, 0, 2, "late"), Err(ResponseError::InvalidProducerEpoch));
+        send(&p, 1, 1, 0, "a3").unwrap();
+        append(&p, &keyed(&[("k", Some("after"))], 1000, NO_PRODUCER, Compression::None)).unwrap();
+        assert_eq!(seen(&p), (vec!["b1".to_owned()], 5));
+        let producers = |p: &Partition| {
+            let mut all = p.log().producers();
+            all.sort_by_key(|p| p.id);
+            all
+        };
+        let before = producers(&p);
+        assert_eq!((before[0].epoch, before[0].last_sequence, before[0].open_from), (1, 0, Some(5)));
+        assert_eq!((before[1].epoch, before[1].last_sequence, before[1].open_from), (1, -1, None));
+        drop(p);
+
+        let p = Partition::new(Log::open(&dir, limits(200)).unwrap());
+        assert_eq!(producers(&p), before);
+        assert_eq!(seen(&p), (vec!["b1".to_owned()], 5));
+        assert!(p.log().has_open_transaction(1));
+        assert!(!p.log().has_open_transaction(2));
+        p.append_marker(1, 2, true, 1000).unwrap();
+        assert_eq!(seen(&p), (["b1", "a3", "after"].map(str::to_owned).to_vec(), 8));
+
+        // Retention forgets what it has removed.
+        let settings = TopicSettings { retention_ms: 10, ..Default::default() };
+        p.apply_retention(&settings, 5000).unwrap();
+        assert_eq!(bounds(&p), (8, 8));
+        assert!(p.log().producers.aborted.is_empty());
+    }
+
+    /// Random transactions of several producers, compacted and reopened at random
+    /// points. What consumers see is compared with a simple model.
+    #[test]
+    fn compaction_keeps_what_was_committed() {
+        std::thread::scope(|scope| {
+            for thread in 0..6 {
+                scope.spawn(move || (1..=60).skip(thread).step_by(6).for_each(random_transactions));
+            }
+        });
+    }
+
+    fn random_transactions(seed: u64) {
+        {
+            let mut state = seed;
+            let mut random = |n: u64| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (state >> 33) % n
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("0");
+            let mut p = Partition::new(Log::create(&dir, limits(600)).unwrap());
+            let settings = TopicSettings { delete_retention_ms: 50, ..compacting() };
+            // Epoch, next sequence and undecided records of every producer.
+            let mut producers = vec![(0_i16, 0_i32, Vec::new()); 3];
+            let mut committed = std::collections::BTreeMap::new();
+            let mut passes = 0;
+            for step in 0..400_i64 {
+                let now = 1000 + step * 10;
+                let id = random(3) as usize;
+                match random(20) {
+                    0..12 => {
+                        let (epoch, sequence, open) = &mut producers[id];
+                        let (key, value) = (format!("k{}", random(6)), format!("v{step}"));
+                        let value = (random(6) > 0).then_some(value);
+                        let b = keyed(
+                            &[(&key, value.as_deref())],
+                            now,
+                            (id as i64, *sequence),
+                            Compression::None,
+                        );
+                        let offset = append(&p, &transactional(&b, *epoch)).unwrap();
+                        *sequence += 1;
+                        open.push((offset, (key, value)));
+                    }
+                    12..17 => {
+                        let (epoch, sequence, open) = &mut producers[id];
+                        let commit = random(2) == 0;
+                        *epoch += 1;
+                        *sequence = 0;
+                        p.append_marker(id as i64, *epoch, commit, now).unwrap();
+                        let ended = std::mem::take(open);
+                        committed.extend(ended.into_iter().filter(|_| commit));
+                    }
+                    17 | 18 => {
+                        let max_keys = 1 + random(6) as usize;
+                        let before = p.log().compaction;
+                        p.compact_with(&settings, now, max_keys).unwrap();
+                        passes += i32::from(p.log().compaction != before);
+                    }
+                    _ => {
+                        drop(p);
+                        p = Partition::new(Log::open(&dir, limits(600)).unwrap());
+                    }
+                }
+                let stable = p.log().last_stable_offset();
+                let open = producers.iter().filter_map(|p| Some(p.2.first()?.0)).min();
+                assert_eq!(stable, open.unwrap_or(p.log().end_offset()), "seed {seed} step {step}");
+                let from = if step % 2 == 0 { 0 } else { random(stable as u64 + 1) as i64 };
+                let (rows, end) = committed_rows(&p, from);
+                assert_eq!(end, stable);
+                let mut newest = HashMap::new();
+                for (offset, (key, value)) in committed.range(from..stable) {
+                    newest.insert(key.clone(), (*offset, value.clone()));
+                }
+                for (offset, key, value) in &rows {
+                    assert_eq!(
+                        committed.get(offset),
+                        Some(&(key.clone(), value.clone())),
+                        "seed {seed} step {step}"
+                    );
+                    if newest.get(key).is_some_and(|n| n.0 == *offset) {
+                        newest.remove(key);
+                    }
+                }
+                let lost: Vec<_> = newest.iter().filter(|n| n.1.1.is_some()).collect();
+                assert!(lost.is_empty(), "seed {seed} step {step}: lost {lost:?}");
+            }
+            assert!(passes > 3, "seed {seed}: {passes} passes");
+            // Once all is settled and old enough, no aborted record or old marker is left.
+            for (id, producer) in producers.iter().enumerate() {
+                p.append_marker(id as i64, producer.0 + 1, false, 10_000).unwrap();
+            }
+            for i in 0..4 {
+                for _ in 0..10 {
+                    let b = keyed(&[("end", Some("x"))], 10_000 + i * 1000, NO_PRODUCER, Compression::None);
+                    append(&p, &b).unwrap();
+                }
+                p.compact(&settings, 10_000 + i * 1000).unwrap();
+            }
+            let clean = p.log().compaction.clean_until;
+            let mut offset = 0;
+            while offset < clean {
+                let data = p.fetch(offset, 1, true, false).unwrap().records;
+                let header = BatchHeader::parse(&data).unwrap();
+                assert!(!header.is_control() || header.base_offset >= clean, "seed {seed}");
+                offset = header.last_offset() + 1;
+            }
         }
     }
 }

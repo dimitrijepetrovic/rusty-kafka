@@ -74,6 +74,30 @@ impl BatchHeader {
         ((i64::from(self.base_sequence) + i64::from(self.last_offset_delta)) % (1 << 31)) as i32
     }
 
+    /// Part of a transaction: data as well as the marker that ends it.
+    pub fn is_transactional(&self) -> bool {
+        self.attributes & ATTR_TRANSACTIONAL != 0
+    }
+
+    /// Written by the broker for the broker's and the clients' own use.
+    pub fn is_control(&self) -> bool {
+        self.attributes & ATTR_CONTROL != 0
+    }
+
+    /// Whether this marker commits its transaction. `None` if it is not a marker.
+    pub fn commits(&self, batch: &Bytes) -> Option<bool> {
+        if !self.is_control() {
+            return None;
+        }
+        let payload = self.payload(batch).ok()?;
+        match self.records(&payload).ok()?.first()?.key? {
+            // Version (0), then type.
+            [_, _, 0, 0] => Some(false),
+            [_, _, 0, 1] => Some(true),
+            _ => None,
+        }
+    }
+
     /// `batch` must be exactly this header's batch.
     pub fn crc_matches(&self, batch: &[u8]) -> bool {
         crc32c::crc32c(&batch[CRC_START..]) == self.crc
@@ -154,6 +178,28 @@ impl BatchHeader {
         out[17..21].copy_from_slice(&crc.to_be_bytes());
         Ok(out.freeze())
     }
+}
+
+/// The batch that ends a producer's transaction in one partition.
+pub fn marker(producer_id: i64, producer_epoch: i16, commit: bool, now_ms: i64) -> (BatchHeader, Bytes) {
+    let mut b = BytesMut::zeroed(HEADER_LEN);
+    // One record without headers: key is version and type, value is version and
+    // coordinator epoch. That epoch counts moves between brokers; there are none.
+    b.extend_from_slice(&[0x20, 0, 0, 0, 8, 0, 0, 0, u8::from(commit), 12, 0, 0, 0, 0, 0, 0, 0]);
+    let length = (b.len() - PREFIX_LEN) as i32;
+    b[8..12].copy_from_slice(&length.to_be_bytes());
+    b[16] = MAGIC;
+    b[21..23].copy_from_slice(&(ATTR_TRANSACTIONAL | ATTR_CONTROL).to_be_bytes());
+    b[27..35].copy_from_slice(&now_ms.to_be_bytes());
+    b[35..43].copy_from_slice(&now_ms.to_be_bytes());
+    b[43..51].copy_from_slice(&producer_id.to_be_bytes());
+    b[51..53].copy_from_slice(&producer_epoch.to_be_bytes());
+    b[53..57].copy_from_slice(&(-1i32).to_be_bytes());
+    b[57..61].copy_from_slice(&1i32.to_be_bytes());
+    let crc = crc32c::crc32c(&b[CRC_START..]);
+    b[17..21].copy_from_slice(&crc.to_be_bytes());
+    let b = b.freeze();
+    (BatchHeader::parse(&b).expect("just built"), b)
 }
 
 /// A record as it is stored. Only what compaction needs is decoded.
@@ -267,10 +313,8 @@ pub fn validate(records: &[u8], max_size: usize, now_ms: i64) -> Result<BatchHea
     if header.attributes & (ATTR_CONTROL | ATTR_TIMESTAMP_TYPE) != 0 {
         return Err(ResponseError::InvalidRecord);
     }
-    // Transactions are milestone 3. Storing such a batch would expose
-    // uncommitted records to every reader.
-    if header.attributes & ATTR_TRANSACTIONAL != 0 {
-        return Err(ResponseError::InvalidTxnState);
+    if header.is_transactional() && header.producer_id < 0 {
+        return Err(ResponseError::InvalidRecord);
     }
     if header.producer_id >= 0 && (header.producer_epoch < 0 || header.base_sequence < 0) {
         return Err(ResponseError::InvalidRecord);
@@ -312,6 +356,23 @@ mod tests {
         let crc = crc32c::crc32c(&b[CRC_START..]);
         b[17..21].copy_from_slice(&crc.to_be_bytes());
         b.freeze()
+    }
+
+    /// The bytes are from the log of Kafka 4.4.0, except for the base offset.
+    #[test]
+    fn markers_are_the_same_as_kafkas() {
+        let abort = "000000000000000000000042000000000291092843003000000000000001a2aaedbc51000001a2\
+                     aaedbc5100000000000000000001ffffffff000000012000000008000000000c00000000000000";
+        let commit = "000000000000000000000042000000000206dffe41003000000000000001a2aaedc18e000001a2\
+                      aaedc18e00000000000000000003ffffffff000000012000000008000000010c00000000000000";
+        for (hex, epoch, commits, time) in
+            [(abort, 1, false, 0x1a2_aaed_bc51), (commit, 3, true, 0x1a2_aaed_c18e)]
+        {
+            let (header, b) = marker(0, epoch, commits, time);
+            assert_eq!(b.iter().map(|b| format!("{b:02x}")).collect::<String>(), hex);
+            assert_eq!(header.commits(&b), Some(commits));
+            assert_eq!(validate(&b, 1000, time), Err(ResponseError::InvalidRecord), "from a client");
+        }
     }
 
     #[test]

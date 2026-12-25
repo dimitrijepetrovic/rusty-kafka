@@ -6,10 +6,14 @@ use std::time::{Duration, Instant};
 use bytes::{BufMut, Bytes, BytesMut};
 use kafka_protocol::ResponseError;
 use kafka_protocol::indexmap::IndexMap;
+use kafka_protocol::messages::add_partitions_to_txn_request::{
+    AddPartitionsToTxnTopic, AddPartitionsToTxnTransaction,
+};
 use kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic;
 use kafka_protocol::messages::create_topics_request::{CreatableTopic, CreatableTopicConfig};
 use kafka_protocol::messages::delete_topics_request::DeleteTopicState;
 use kafka_protocol::messages::describe_configs_request::DescribeConfigsResource;
+use kafka_protocol::messages::describe_producers_request::TopicRequest;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
 use kafka_protocol::messages::incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
 use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
@@ -27,6 +31,9 @@ use kafka_protocol::messages::offset_fetch_request::{
 };
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::sync_group_request::SyncGroupRequestAssignment;
+use kafka_protocol::messages::txn_offset_commit_request::{
+    TxnOffsetCommitRequestPartition, TxnOffsetCommitRequestTopic,
+};
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::{
     Decodable, HeaderVersion, Request, StrBytes, encode_request_header_into_buffer,
@@ -39,6 +46,7 @@ use rusty_kafka::config::{SETTINGS, TopicSettings};
 use rusty_kafka::groups::{Groups, Settings};
 use rusty_kafka::handlers::{APIS, Broker};
 use rusty_kafka::server;
+use rusty_kafka::transactions::Transactions;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -59,6 +67,7 @@ async fn start() -> Server {
         Settings { initial_rebalance_delay: Duration::ZERO, offsets_retention: Duration::from_secs(3600) };
     let broker = Broker {
         groups: Groups::open(dir.path(), settings, &catalog).unwrap(),
+        transactions: Transactions::open(dir.path()).unwrap(),
         catalog,
         node_id: 1,
         advertised_host: "127.0.0.1".into(),
@@ -67,6 +76,7 @@ async fn start() -> Server {
         // The records here have timestamps from 1970, which retention would act on.
         retention_check_interval: Duration::from_secs(3600),
         compaction_check_interval: Duration::from_millis(50),
+        transaction_check_interval: Duration::from_millis(50),
     };
     tokio::spawn(server::serve(listener, Arc::new(broker)));
     Server { port, _dir: dir }
@@ -191,6 +201,9 @@ async fn admin_apis_in_every_version() {
             )
             .await;
         assert_eq!((r.error_code, r.api_keys.len()), (0, APIS.len()));
+        if v >= 3 {
+            assert_eq!(r.finalized_features[0].max_version_level, 2);
+        }
     }
     for v in versions(ApiKey::CreateTopics) {
         let topic = format!("create-{v}");
@@ -240,10 +253,6 @@ async fn admin_apis_in_every_version() {
         assert_eq!(r.error_code, 0);
         assert!(!ids.contains(&r.producer_id));
         ids.push(r.producer_id);
-        let r = c
-            .call(&InitProducerIdRequest::default().with_transactional_id(Some(TransactionalId(s("tx")))), v)
-            .await;
-        assert_ne!(r.error_code, 0);
     }
     for v in versions(ApiKey::DeleteTopics) {
         create(c, "victim").await;
@@ -657,4 +666,165 @@ async fn settings_can_be_altered() {
         let request = DeleteTopicsRequest::default().with_topic_names(vec![name("t")]);
         assert_eq!(c.call(&request, 1).await.responses[0].error_code, 0);
     }
+}
+
+fn transactional_batch(value: &str, producer: (ProducerId, i16), sequence: i32) -> Bytes {
+    let mut records = RecordBatchDecoder::decode(&mut batch(value)).unwrap().records;
+    // Markers have the current time too. Far from it, segments would be finished by age.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    for r in &mut records {
+        r.timestamp = now.as_millis() as i64;
+        (r.transactional, r.producer_id, r.producer_epoch, r.sequence) =
+            (true, producer.0.0, producer.1, sequence);
+    }
+    let mut buf = BytesMut::new();
+    let options = RecordEncodeOptions { version: 2, compression: Compression::None };
+    RecordBatchEncoder::encode(&mut buf, &records, &options).unwrap();
+    buf.freeze()
+}
+
+/// One transaction with every version of the requests involved, which are as many
+/// as the newest protocol has or, if there are fewer, the closest.
+#[tokio::test(flavor = "multi_thread")]
+async fn transaction_apis_in_every_version() {
+    let server = start().await;
+    let c = &mut Client::connect(&server).await;
+    let id = create(c, "data").await;
+    let tid = || TransactionalId(s("tx"));
+    let group = || GroupId(s("tx-group"));
+    let mut end = 0;
+    for v in 0..=6 {
+        let find = near(ApiKey::FindCoordinator, v);
+        let request = FindCoordinatorRequest::default().with_key_type(i8::from(find > 0));
+        let request =
+            if find >= 4 { request.with_coordinator_keys(vec![s("tx")]) } else { request.with_key(s("tx")) };
+        let r = c.call(&request, find).await;
+        let port = if find >= 4 { r.coordinators[0].port } else { r.port };
+        assert_eq!(port, i32::from(server.port));
+
+        let init = near(ApiKey::InitProducerId, v);
+        let request = InitProducerIdRequest::default()
+            .with_transactional_id(Some(tid()))
+            .with_transaction_timeout_ms(60_000);
+        let r = c.call(&request, init).await;
+        assert_eq!(r.error_code, 0);
+        let mut producer = (r.producer_id, r.producer_epoch);
+
+        let newer = near(ApiKey::EndTxn, v) >= 5;
+        for commit in [true, false] {
+            if !newer {
+                let add = near(ApiKey::AddPartitionsToTxn, v);
+                let topic =
+                    AddPartitionsToTxnTopic::default().with_name(name("data")).with_partitions(vec![0]);
+                let request = if add >= 4 {
+                    let one = AddPartitionsToTxnTransaction::default()
+                        .with_transactional_id(tid())
+                        .with_producer_id(producer.0)
+                        .with_producer_epoch(producer.1)
+                        .with_topics(vec![topic]);
+                    AddPartitionsToTxnRequest::default().with_transactions(vec![one])
+                } else {
+                    AddPartitionsToTxnRequest::default()
+                        .with_v3_and_below_transactional_id(tid())
+                        .with_v3_and_below_producer_id(producer.0)
+                        .with_v3_and_below_producer_epoch(producer.1)
+                        .with_v3_and_below_topics(vec![topic])
+                };
+                let r = c.call(&request, add).await;
+                let results = if add >= 4 {
+                    r.results_by_transaction[0].topic_results.clone()
+                } else {
+                    r.results_by_topic_v3_and_below
+                };
+                assert_eq!(results[0].results_by_partition[0].partition_error_code, 0);
+                let request = AddOffsetsToTxnRequest::default()
+                    .with_transactional_id(tid())
+                    .with_producer_id(producer.0)
+                    .with_producer_epoch(producer.1)
+                    .with_group_id(group());
+                assert_eq!(c.call(&request, near(ApiKey::AddOffsetsToTxn, v)).await.error_code, 0);
+            }
+            let version = if newer { 12 } else { 11 };
+            let sequence = i32::from(!commit && !newer);
+            let value = if commit { "yes" } else { "no" };
+            let request = produce("data", id, version, transactional_batch(value, producer, sequence))
+                .with_transactional_id(Some(tid()));
+            let r = c.call(&request, version).await;
+            let p = &r.responses[0].partition_responses[0];
+            assert_eq!((p.error_code, p.base_offset), (0, end));
+
+            let offsets = if newer { near(ApiKey::TxnOffsetCommit, v) } else { v.min(4) };
+            let partition = TxnOffsetCommitRequestPartition::default()
+                .with_committed_offset(end)
+                .with_committed_metadata(Some(s("note")));
+            let topic = TxnOffsetCommitRequestTopic::default().with_partitions(vec![partition]);
+            let topic = if offsets >= 6 { topic.with_topic_id(id) } else { topic.with_name(name("data")) };
+            let request = TxnOffsetCommitRequest::default()
+                .with_transactional_id(tid())
+                .with_group_id(group())
+                .with_producer_id(producer.0)
+                .with_producer_epoch(producer.1)
+                .with_generation_id_or_member_epoch(-1)
+                .with_topics(vec![topic]);
+            let r = c.call(&request, offsets).await;
+            assert_eq!(r.topics[0].partitions[0].error_code, 0);
+
+            for v in versions(ApiKey::Fetch).filter(|v| *v >= 4) {
+                let r = c.call(&fetch("data", id, v, 0).with_isolation_level(1), v).await;
+                assert_eq!(r.responses[0].partitions[0].last_stable_offset, end);
+            }
+            for v in versions(ApiKey::ListOffsets).filter(|v| *v >= 2) {
+                let topic = ListOffsetsTopic::default()
+                    .with_name(name("data"))
+                    .with_partitions(vec![ListOffsetsPartition::default().with_timestamp(-1)]);
+                let request = ListOffsetsRequest::default().with_isolation_level(1).with_topics(vec![topic]);
+                assert_eq!(c.call(&request, v).await.topics[0].partitions[0].offset, end);
+            }
+            let r =
+                c.call(&DescribeTransactionsRequest::default().with_transactional_ids(vec![tid()]), 0).await;
+            let t = &r.transaction_states[0];
+            assert_eq!((t.error_code, t.transaction_state.as_str()), (0, "Ongoing"));
+            assert_eq!((t.topics[0].topic.as_str(), &t.topics[0].partitions[..]), ("data", &[0][..]));
+
+            let request = EndTxnRequest::default()
+                .with_transactional_id(tid())
+                .with_producer_id(producer.0)
+                .with_producer_epoch(producer.1)
+                .with_committed(commit);
+            let r = c.call(&request, near(ApiKey::EndTxn, v)).await;
+            assert_eq!(r.error_code, 0);
+            if newer {
+                assert_eq!((r.producer_id, r.producer_epoch), (producer.0, producer.1 + 1));
+                producer = (r.producer_id, r.producer_epoch);
+            }
+            let kept = if commit { end } else { end - 2 };
+            assert_eq!(committed(c, "tx-group", id, 8, false).await[0], (0, kept));
+            end += 2;
+        }
+        let r = c.call(&fetch("data", id, 12, 0).with_isolation_level(1), 12).await;
+        let p = &r.responses[0].partitions[0];
+        assert_eq!((p.last_stable_offset, p.high_watermark), (end, end));
+        let aborted: Vec<_> = p.aborted_transactions.iter().flatten().map(|a| a.first_offset).collect();
+        assert_eq!(aborted, (0..=i64::from(v)).map(|i| i * 4 + 2).collect::<Vec<_>>());
+    }
+    for v in versions(ApiKey::ListTransactions) {
+        let request = ListTransactionsRequest::default()
+            .with_state_filters(vec![s("CompleteAbort"), s("Nonsense")])
+            .with_duration_filter(-1);
+        let r = c.call(&request, v).await;
+        assert_eq!((r.error_code, &r.unknown_state_filters), (0, &vec![s("Nonsense")]));
+        assert_eq!(r.transaction_states[0].transactional_id, tid());
+        if v >= 2 {
+            let ask = |pattern| request.clone().with_transactional_id_pattern(Some(s(pattern)));
+            assert_eq!(c.call(&ask("t.*"), v).await.transaction_states.len(), 1);
+            assert_eq!(c.call(&ask("t"), v).await.transaction_states.len(), 0);
+            let r = c.call(&ask("("), v).await;
+            assert_eq!(r.error_code, ResponseError::InvalidRegularExpression.code());
+        }
+    }
+    let topic = TopicRequest::default().with_name(name("data")).with_partition_indexes(vec![0, 5]);
+    let r = c.call(&DescribeProducersRequest::default().with_topics(vec![topic]), 0).await;
+    let partitions = &r.topics[0].partitions;
+    assert_eq!(partitions[0].active_producers[0].current_txn_start_offset, -1);
+    assert_eq!(partitions[1].error_code, ResponseError::UnknownTopicOrPartition.code());
 }
