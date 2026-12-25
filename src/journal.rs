@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tracing::{error, warn};
@@ -31,6 +31,36 @@ pub struct Journal {
 impl Journal {
     /// Passes on every entry of an existing file, up to the first damaged one.
     pub fn read<E: DeserializeOwned>(dir: &Path, name: &str, mut f: impl FnMut(E)) -> anyhow::Result<()> {
+        Self::read_undamaged(dir, name, &mut f).map(|rest| {
+            if !rest.is_empty() {
+                warn!("dropping {} damaged bytes at the end of {name}", rest.len());
+            }
+        })
+    }
+
+    /// As `read`, but for files where every entry was synced before going on, so
+    /// that only the last can be damaged by a crash. Fails if any follows it.
+    pub fn read_synced<E: DeserializeOwned>(
+        dir: &Path,
+        name: &str,
+        mut f: impl FnMut(E),
+    ) -> anyhow::Result<()> {
+        let rest = Self::read_undamaged(dir, name, &mut f)?;
+        // Every payload is a JSON object, which rules out most places at once.
+        let entry_at = |i| rest.get(i + 8) == Some(&b'{') && split_entry(&rest[i..]).is_some();
+        ensure!(!(0..rest.len()).any(entry_at), "{} is damaged", dir.join(name).display());
+        if !rest.is_empty() {
+            warn!("dropping an incomplete entry at the end of {name}");
+        }
+        Ok(())
+    }
+
+    /// Returns what comes after the last good entry.
+    fn read_undamaged<E: DeserializeOwned>(
+        dir: &Path,
+        name: &str,
+        f: &mut impl FnMut(E),
+    ) -> anyhow::Result<Vec<u8>> {
         let path = dir.join(name);
         let data = if path.exists() { fs::read(&path)? } else { Vec::new() };
         let mut rest = &data[..];
@@ -39,10 +69,7 @@ impl Journal {
                 .with_context(|| format!("{} was written by another version", path.display()))?);
             rest = after;
         }
-        if !rest.is_empty() {
-            warn!("dropping {} damaged bytes at the end of {}", rest.len(), path.display());
-        }
-        Ok(())
+        Ok(rest.to_vec())
     }
 
     /// Creates or replaces the file.

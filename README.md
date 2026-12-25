@@ -23,7 +23,7 @@ rest.
 | 2 | Consumer groups and offsets | built |
 | | Retention and compaction | built |
 | 3 | Transactions | built |
-| 4 | Replication and Raft-based metadata | |
+| 4 | Replication and Raft-based metadata | in progress: the Raft core exists, but the broker does not use it yet |
 
 Connect, Streams, MirrorMaker and tiered storage are out of scope.
 

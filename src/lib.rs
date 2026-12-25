@@ -10,6 +10,7 @@ pub mod journal;
 pub mod log;
 mod offsets;
 mod pool;
+pub mod raft;
 pub mod server;
 pub mod transactions;
 mod upkeep;

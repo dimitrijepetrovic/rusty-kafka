@@ -16,7 +16,7 @@ crc32c = "0.6"
 kafka-protocol = { version = "0.19.0", features = ["messages_enums"] }
 libc = "0.2"
 regex = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 siphasher = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
