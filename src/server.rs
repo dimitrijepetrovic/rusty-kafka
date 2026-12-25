@@ -66,7 +66,7 @@ async fn connection(socket: TcpStream, peer: SocketAddr, broker: &Broker) -> any
     Ok(())
 }
 
-async fn read_frame(read: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Option<Bytes>> {
+pub(crate) async fn read_frame(read: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Option<Bytes>> {
     let len = match read.read_u32().await {
         Ok(len) => len as usize,
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),

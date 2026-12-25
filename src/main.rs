@@ -2,20 +2,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use clap::Parser;
 use rusty_kafka::catalog::{Catalog, Defaults};
+use rusty_kafka::cluster::{self, Cluster, parse_nodes};
 use rusty_kafka::config::TopicSettings;
 use rusty_kafka::groups::{Groups, Settings};
 use rusty_kafka::handlers::Broker;
+use rusty_kafka::metadata::Address;
+use rusty_kafka::raft::NodeId;
 use rusty_kafka::server;
 use rusty_kafka::transactions::Transactions;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::{JoinSet, block_in_place};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-/// A single-node message broker that speaks the Apache Kafka protocol.
+/// A message broker that speaks the Apache Kafka protocol.
 #[derive(Parser)]
 #[command(version)]
 struct Args {
@@ -28,8 +32,16 @@ struct Args {
     /// host:port that clients should connect to, if different from --listen
     #[arg(long)]
     advertise: Option<String>,
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(0..))]
     node_id: i32,
+    /// All nodes of the cluster, as id=host:port,id=host:port. They use these addresses
+    /// among themselves, without authentication or encryption. All need the same list and
+    /// the same defaults for topics
+    #[arg(long, value_parser = parse_nodes)]
+    cluster: Option<Nodes>,
+    /// Address to listen on for other nodes, if different from the one in --cluster
+    #[arg(long, requires = "cluster")]
+    peer_listen: Option<String>,
     /// Partitions for topics created without a count
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..))]
     num_partitions: i32,
@@ -67,6 +79,9 @@ struct Args {
     offsets_retention_minutes: u32,
 }
 
+/// An alias, because clap would take a plain map for several values.
+type Nodes = std::collections::BTreeMap<NodeId, String>;
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -81,20 +96,52 @@ async fn main() -> anyhow::Result<()> {
     );
     let advertised_port = port.parse().with_context(|| format!("bad port in {advertise}"))?;
 
+    let address = Address { host: host.trim_matches(['[', ']']).to_owned(), port: advertised_port };
+
     raise_file_limit();
-    let catalog = Catalog::open(
-        &args.data_dir,
-        Defaults {
-            partitions: args.num_partitions,
-            settings: TopicSettings {
-                segment_bytes: args.segment_bytes,
-                max_message_bytes: args.max_message_bytes,
-                retention_ms: args.retention_ms,
-                retention_bytes: args.retention_bytes,
-                ..TopicSettings::default()
-            },
+    // Handlers first: a signal arriving during startup must not be lost.
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let stop = async {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+        info!("shutting down");
+    };
+    tokio::pin!(stop);
+
+    let defaults = Defaults {
+        partitions: args.num_partitions,
+        settings: TopicSettings {
+            segment_bytes: args.segment_bytes,
+            max_message_bytes: args.max_message_bytes,
+            retention_ms: args.retention_ms,
+            retention_bytes: args.retention_bytes,
+            ..TopicSettings::default()
         },
-    )?;
+    };
+    let mut cluster = JoinSet::new();
+    let catalog = if let Some(nodes) = &args.cluster {
+        let (id, nodes) = (args.node_id, nodes.clone());
+        let Some(own) = nodes.get(&id) else { bail!("--cluster has no node {id}, which this is") };
+        let own = args.peer_listen.as_ref().unwrap_or(own);
+        let listener = TcpListener::bind(own).await.with_context(|| format!("binding {own}"))?;
+        let catalog = Arc::new(Catalog::open_member(&args.data_dir, defaults, id, nodes.keys().copied())?);
+        let config = cluster::Config { id, nodes, tick: Duration::from_millis(100) };
+        cluster.spawn(Cluster::open(&args.data_dir, config, Arc::clone(&catalog))?.run(listener));
+        tokio::select! {
+            () = catalog.join(address.clone()) => {}
+            e = failure(&mut cluster) => return Err(e),
+            () = &mut stop => {
+                block_in_place(|| catalog.sync());
+                return Ok(());
+            }
+        }
+        catalog
+    } else {
+        Arc::new(Catalog::open(&args.data_dir, defaults)?)
+    };
     let settings = Settings {
         initial_rebalance_delay: Duration::from_millis(args.group_initial_rebalance_delay_ms.into()),
         offsets_retention: Duration::from_secs(60 * u64::from(args.offsets_retention_minutes)),
@@ -105,7 +152,7 @@ async fn main() -> anyhow::Result<()> {
         groups,
         transactions: Transactions::open(&args.data_dir)?,
         node_id: args.node_id,
-        advertised_host: host.trim_matches(['[', ']']).to_owned(),
+        advertised_host: address.host,
         advertised_port,
         auto_create_topics: args.auto_create_topics,
         retention_check_interval: Duration::from_millis(args.retention_check_interval_ms.into()),
@@ -113,24 +160,29 @@ async fn main() -> anyhow::Result<()> {
         transaction_check_interval: Duration::from_millis(args.transaction_check_interval_ms.into()),
     });
 
-    // Handlers first: a signal arriving during startup must not be lost.
-    let mut term = signal(SignalKind::terminate())?;
-    let mut int = signal(SignalKind::interrupt())?;
     let listener =
         TcpListener::bind(&args.listen).await.with_context(|| format!("binding {}", args.listen))?;
     info!("listening on {}, advertised as {advertise}", args.listen);
-    tokio::select! {
-        () = server::serve(listener, Arc::clone(&broker)) => {}
-        _ = term.recv() => {}
-        _ = int.recv() => {}
-    }
-    info!("shutting down");
-    tokio::task::block_in_place(|| {
+    let result = tokio::select! {
+        () = server::serve(listener, Arc::clone(&broker)) => Ok(()),
+        () = &mut stop => Ok(()),
+        e = failure(&mut cluster) => Err(e),
+    };
+    block_in_place(|| {
         broker.catalog.sync();
         broker.groups.sync();
         broker.transactions.sync();
     });
-    Ok(())
+    result
+}
+
+/// Waits until this node cannot take part in the cluster any more.
+async fn failure(cluster: &mut JoinSet<anyhow::Error>) -> anyhow::Error {
+    match cluster.join_next().await {
+        Some(Ok(e)) => e,
+        Some(Err(e)) => e.into(),
+        None => std::future::pending().await,
+    }
 }
 
 /// Every segment keeps a file open, and the usual soft limit is only 1024.

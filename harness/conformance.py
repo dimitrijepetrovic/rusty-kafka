@@ -3,10 +3,11 @@
 
     harness/conformance.py                  # both brokers
     harness/conformance.py --target kafka   # validate the harness itself
+    harness/conformance.py --target rusty-cluster   # three nodes of rusty-kafka
     harness/conformance.py -k offsets       # only cases whose name contains "offsets"
 
 A case asserts what it expects and returns the behaviour it observed. It passes
-only if the assertions hold; with both targets, the observations must also match.
+only if the assertions hold; with several targets, the observations must also match.
 """
 
 import argparse
@@ -18,7 +19,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
-from targets import KAFKA, ROOT, TARGETS, java, java_command, kcat
+from targets import EXTRA_TARGETS, KAFKA, ROOT, TARGETS, java, java_command, kcat
 
 CASES = []
 
@@ -762,7 +763,11 @@ def attempt(name, target, fn):
 
 def run(name, selected, workers):
     """Cases use their own topics, so they run concurrently, except those that kill the broker."""
-    target = TARGETS[name]()
+    target = {**TARGETS, **EXTRA_TARGETS}[name]()
+    skipped = [c.__name__ for c in selected if c.__name__.startswith(target.not_applicable)]
+    if skipped:
+        print(f"== {name}: NOT APPLICABLE, not run: {', '.join(skipped)}", flush=True)
+        selected = [c for c in selected if c.__name__ not in skipped]
     print(f"== {name}: started in {target.start():.2f}s", flush=True)
     try:
         shared = [c for c in selected if not c.__name__.startswith("zz_")]
@@ -779,7 +784,7 @@ def run(name, selected, workers):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--target", choices=TARGETS, action="append")
+    parser.add_argument("--target", choices=[*TARGETS, *EXTRA_TARGETS], action="append")
     parser.add_argument("-k", default="", help="only cases whose name contains this")
     parser.add_argument("--workers", type=int, default=8, help="concurrent cases per broker")
     args = parser.parse_args()
@@ -793,13 +798,15 @@ def main():
     bad = sum(r[0] != "ok" for per in results.values() for r in per.values())
     if len(results) > 1:
         for fn in selected:
-            seen = [per[fn.__name__] for per in results.values()]
+            seen = [per[fn.__name__] for per in results.values() if fn.__name__ in per]
             if all(s[0] == "ok" for s in seen) and any(s != seen[0] for s in seen):
                 bad += 1
                 print(f"DIFFERS {fn.__name__}")
                 for name, per in results.items():
-                    print(f"    {name}: {str(per[fn.__name__][1])[:600]}")
-    print(f"{len(selected)} cases, {bad} problem(s)")
+                    if fn.__name__ in per:
+                        print(f"    {name}: {str(per[fn.__name__][1])[:600]}")
+    ran = ", ".join(f"{len(per)} on {name}" for name, per in results.items())
+    print(f"cases: {ran}; {bad} problem(s)")
     sys.exit(bool(bad))
 
 

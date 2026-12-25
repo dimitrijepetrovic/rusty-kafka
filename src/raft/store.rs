@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use super::{Change, Durable};
 use crate::journal::Journal;
 
-const FILE: &str = "raft.log";
+pub const FILE: &str = "raft.log";
 
 pub struct Store {
     journal: Journal,

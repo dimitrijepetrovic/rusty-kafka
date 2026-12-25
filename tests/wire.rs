@@ -1,20 +1,21 @@
 //! Talks to a real server over TCP, in every advertised version of every API.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
+use common::*;
 use kafka_protocol::ResponseError;
-use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::messages::add_partitions_to_txn_request::{
     AddPartitionsToTxnTopic, AddPartitionsToTxnTransaction,
 };
 use kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic;
-use kafka_protocol::messages::create_topics_request::{CreatableTopic, CreatableTopicConfig};
+use kafka_protocol::messages::create_topics_request::CreatableTopicConfig;
 use kafka_protocol::messages::delete_topics_request::DeleteTopicState;
 use kafka_protocol::messages::describe_configs_request::DescribeConfigsResource;
 use kafka_protocol::messages::describe_producers_request::TopicRequest;
-use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
 use kafka_protocol::messages::incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
 use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
 use kafka_protocol::messages::leave_group_request::MemberIdentity;
@@ -29,27 +30,20 @@ use kafka_protocol::messages::offset_delete_request::{
 use kafka_protocol::messages::offset_fetch_request::{
     OffsetFetchRequestGroup, OffsetFetchRequestTopic, OffsetFetchRequestTopics,
 };
-use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::sync_group_request::SyncGroupRequestAssignment;
 use kafka_protocol::messages::txn_offset_commit_request::{
     TxnOffsetCommitRequestPartition, TxnOffsetCommitRequestTopic,
 };
 use kafka_protocol::messages::*;
-use kafka_protocol::protocol::{
-    Decodable, HeaderVersion, Request, StrBytes, encode_request_header_into_buffer,
-};
-use kafka_protocol::records::{
-    Compression, Record, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
-};
-use rusty_kafka::catalog::{Catalog, Defaults};
-use rusty_kafka::config::{SETTINGS, TopicSettings};
-use rusty_kafka::groups::{Groups, Settings};
-use rusty_kafka::handlers::{APIS, Broker};
+use kafka_protocol::protocol::{Decodable, StrBytes};
+use kafka_protocol::records::{Compression, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions};
+use rusty_kafka::catalog::Catalog;
+use rusty_kafka::config::SETTINGS;
+use rusty_kafka::handlers::APIS;
 use rusty_kafka::server;
-use rusty_kafka::transactions::Transactions;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpListener;
 use uuid::Uuid;
 
 struct Server {
@@ -61,123 +55,14 @@ async fn start() -> Server {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let defaults = Defaults { partitions: 1, settings: TopicSettings::default() };
-    let catalog = Catalog::open(dir.path(), defaults).unwrap();
-    let settings =
-        Settings { initial_rebalance_delay: Duration::ZERO, offsets_retention: Duration::from_secs(3600) };
-    let broker = Broker {
-        groups: Groups::open(dir.path(), settings, &catalog).unwrap(),
-        transactions: Transactions::open(dir.path()).unwrap(),
-        catalog,
-        node_id: 1,
-        advertised_host: "127.0.0.1".into(),
-        advertised_port: port,
-        auto_create_topics: true,
-        // The records here have timestamps from 1970, which retention would act on.
-        retention_check_interval: Duration::from_secs(3600),
-        compaction_check_interval: Duration::from_millis(50),
-        transaction_check_interval: Duration::from_millis(50),
-    };
-    tokio::spawn(server::serve(listener, Arc::new(broker)));
+    let catalog = Arc::new(Catalog::open(dir.path(), defaults()).unwrap());
+    tokio::spawn(server::serve(listener, broker(dir.path(), catalog, 1, port)));
     Server { port, _dir: dir }
-}
-
-struct Client(TcpStream);
-
-impl Client {
-    async fn connect(server: &Server) -> Self {
-        let socket = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
-        // Otherwise every request waits some 40 ms for a delayed ACK.
-        socket.set_nodelay(true).unwrap();
-        Self(socket)
-    }
-
-    async fn send<R: Request>(&mut self, request: &R, version: i16) {
-        let mut buf = BytesMut::new();
-        let header = RequestHeader::default()
-            .with_request_api_key(R::KEY)
-            .with_request_api_version(version)
-            .with_correlation_id(42);
-        encode_request_header_into_buffer(&mut buf, &header).unwrap();
-        request.encode(&mut buf, version).unwrap();
-        self.0.write_u32(buf.len() as u32).await.unwrap();
-        self.0.write_all(&buf).await.unwrap();
-    }
-
-    async fn frame(&mut self) -> std::io::Result<Bytes> {
-        let mut buf = vec![0; self.0.read_u32().await? as usize];
-        self.0.read_exact(&mut buf).await?;
-        Ok(buf.into())
-    }
-
-    async fn call<R: Request>(&mut self, request: &R, version: i16) -> R::Response {
-        self.send(request, version).await;
-        let mut frame = self.frame().await.unwrap_or_else(|e| panic!("API {} v{version}: {e}", R::KEY));
-        let header = ResponseHeader::decode(&mut frame, R::Response::header_version(version)).unwrap();
-        assert_eq!(header.correlation_id, 42);
-        let response = R::Response::decode(&mut frame, version).unwrap();
-        assert!(frame.is_empty(), "API {} v{version}: trailing bytes", R::KEY);
-        response
-    }
 }
 
 fn versions(key: ApiKey) -> std::ops::RangeInclusive<i16> {
     let (_, min, max) = APIS.iter().find(|a| a.0 == key).unwrap();
     *min..=*max
-}
-
-fn s(text: &str) -> StrBytes {
-    StrBytes::from_string(text.to_owned())
-}
-
-fn name(text: &str) -> TopicName {
-    TopicName(s(text))
-}
-
-fn creation(topic: &str, partitions: i32) -> CreateTopicsRequest {
-    CreateTopicsRequest::default().with_topics(vec![
-        CreatableTopic::default()
-            .with_name(name(topic))
-            .with_num_partitions(partitions)
-            .with_replication_factor(1),
-    ])
-}
-
-fn batch(value: &str) -> Bytes {
-    let record = Record {
-        transactional: false,
-        control: false,
-        delete_horizon: false,
-        partition_leader_epoch: -1,
-        producer_id: -1,
-        producer_epoch: -1,
-        timestamp_type: TimestampType::Creation,
-        offset: 0,
-        sequence: -1,
-        timestamp: 1000,
-        key: None,
-        value: Some(Bytes::copy_from_slice(value.as_bytes())),
-        headers: IndexMap::new(),
-    };
-    let mut buf = BytesMut::new();
-    let options = RecordEncodeOptions { version: 2, compression: Compression::None };
-    RecordBatchEncoder::encode(&mut buf, [&record], &options).unwrap();
-    buf.freeze()
-}
-
-/// Names the topic by name or id, whichever the version uses.
-fn produce(topic: &str, id: Uuid, version: i16, records: Bytes) -> ProduceRequest {
-    let data = TopicProduceData::default()
-        .with_partition_data(vec![PartitionProduceData::default().with_records(Some(records))]);
-    let data = if version >= 13 { data.with_topic_id(id) } else { data.with_name(name(topic)) };
-    ProduceRequest::default().with_acks(-1).with_timeout_ms(1000).with_topic_data(vec![data])
-}
-
-fn fetch(topic: &str, id: Uuid, version: i16, offset: i64) -> FetchRequest {
-    let partition = FetchPartition::default().with_fetch_offset(offset).with_partition_max_bytes(1 << 20);
-    let t = FetchTopic::default().with_partitions(vec![partition]);
-    let t = if version >= 13 { t.with_topic_id(id) } else { t.with_topic(name(topic)) };
-    FetchRequest::default().with_max_bytes(1 << 20).with_min_bytes(1).with_topics(vec![t])
 }
 
 async fn create(client: &mut Client, topic: &str) -> Uuid {
@@ -189,7 +74,7 @@ async fn create(client: &mut Client, topic: &str) -> Uuid {
 #[tokio::test(flavor = "multi_thread")]
 async fn admin_apis_in_every_version() {
     let server = start().await;
-    let c = &mut Client::connect(&server).await;
+    let c = &mut Client::connect(server.port).await;
 
     for v in versions(ApiKey::ApiVersions) {
         let r = c
@@ -271,7 +156,7 @@ async fn admin_apis_in_every_version() {
 #[tokio::test(flavor = "multi_thread")]
 async fn data_apis_in_every_version() {
     let server = start().await;
-    let c = &mut Client::connect(&server).await;
+    let c = &mut Client::connect(server.port).await;
     let id = create(c, "data").await;
     let mut end = 0;
     for v in versions(ApiKey::Produce) {
@@ -315,7 +200,7 @@ async fn data_apis_in_every_version() {
 #[tokio::test(flavor = "multi_thread")]
 async fn fetch_waits_for_data_or_timeout() {
     let server = start().await;
-    let c = &mut Client::connect(&server).await;
+    let c = &mut Client::connect(server.port).await;
     let id = create(c, "wait").await;
 
     let began = Instant::now();
@@ -326,7 +211,7 @@ async fn fetch_waits_for_data_or_timeout() {
     c.send(&fetch("wait", id, 13, 0).with_max_wait_ms(20_000), 13).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let began = Instant::now();
-    Client::connect(&server).await.call(&produce("wait", id, 13, batch("now")), 13).await;
+    Client::connect(server.port).await.call(&produce("wait", id, 13, batch("now")), 13).await;
     let frame = c.frame().await.unwrap();
     assert!(began.elapsed() < Duration::from_secs(5));
     assert!(frame.windows(3).any(|w| w == b"now"));
@@ -335,7 +220,7 @@ async fn fetch_waits_for_data_or_timeout() {
 #[tokio::test(flavor = "multi_thread")]
 async fn acks_zero_gets_no_response() {
     let server = start().await;
-    let c = &mut Client::connect(&server).await;
+    let c = &mut Client::connect(server.port).await;
     let id = create(c, "quiet").await;
     c.send(&produce("quiet", id, 13, batch("x")).with_acks(0), 13).await;
     // The next response belongs to the next request; call() would fail otherwise.
@@ -346,7 +231,7 @@ async fn acks_zero_gets_no_response() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_input_only_costs_its_own_connection() {
     let server = start().await;
-    let mut healthy = Client::connect(&server).await;
+    let mut healthy = Client::connect(server.port).await;
     let mut inputs: Vec<Vec<u8>> = vec![
         vec![0, 0, 0, 2, 1, 1],                             // too short for a header
         vec![0xff; 12],                                     // negative length
@@ -361,7 +246,7 @@ async fn bad_input_only_costs_its_own_connection() {
         inputs.push(junk);
     }
     for input in inputs {
-        let mut c = Client::connect(&server).await;
+        let mut c = Client::connect(server.port).await;
         c.0.write_all(&input).await.unwrap();
         let closed = tokio::time::timeout(Duration::from_secs(5), c.frame()).await;
         assert!(closed.expect("connection left hanging").is_err(), "{input:?}");
@@ -372,7 +257,7 @@ async fn bad_input_only_costs_its_own_connection() {
 #[tokio::test(flavor = "multi_thread")]
 async fn newer_clients_can_step_down() {
     let server = start().await;
-    let mut c = Client::connect(&server).await;
+    let mut c = Client::connect(server.port).await;
     // ApiVersions v99; only the first 8 bytes of the header matter.
     c.0.write_all(&[0, 0, 0, 8, 0, 18, 0, 99, 0, 0, 0, 42]).await.unwrap();
     let mut frame = c.frame().await.unwrap();
@@ -452,7 +337,7 @@ async fn committed(c: &mut Client, group: &str, id: Uuid, v: i16, all: bool) -> 
 #[tokio::test(flavor = "multi_thread")]
 async fn group_apis_in_every_version() {
     let server = start().await;
-    let c = &mut Client::connect(&server).await;
+    let c = &mut Client::connect(server.port).await;
     let id = c.call(&creation("data", 2), 7).await.topics[0].topic_id;
     // The API with the most versions, OffsetCommit, ends at 10.
     for v in 0..=10 {
@@ -557,7 +442,7 @@ async fn group_apis_in_every_version() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebalance_does_not_wait_forever() {
     let server = start().await;
-    let (a, b) = (&mut Client::connect(&server).await, &mut Client::connect(&server).await);
+    let (a, b) = (&mut Client::connect(server.port).await, &mut Client::connect(server.port).await);
     let first = join(a, "g", 9).await;
     // `a` never joins again, so only the timers can let `b` in.
     let began = Instant::now();
@@ -582,7 +467,7 @@ async fn a_rebalance_does_not_wait_forever() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recreated_topic_does_not_inherit_offsets() {
     let server = start().await;
-    let c = &mut Client::connect(&server).await;
+    let c = &mut Client::connect(server.port).await;
     let id = create(c, "data").await;
     let nobody = JoinGroupResponse::default().with_generation_id(-1);
     let r = c.call(&commit("g", &nobody, id, 9, 5), 9).await;
@@ -628,7 +513,7 @@ async fn settings_can_be_altered() {
     const APPEND: i8 = 2;
     const SUBTRACT: i8 = 3;
     let server = start().await;
-    let c = &mut Client::connect(&server).await;
+    let c = &mut Client::connect(server.port).await;
     let unknown = ResponseError::UnknownTopicOrPartition.code();
     let (invalid, bad_request) = (ResponseError::InvalidConfig.code(), ResponseError::InvalidRequest.code());
     for v in versions(ApiKey::IncrementalAlterConfigs) {
@@ -688,7 +573,7 @@ fn transactional_batch(value: &str, producer: (ProducerId, i16), sequence: i32) 
 #[tokio::test(flavor = "multi_thread")]
 async fn transaction_apis_in_every_version() {
     let server = start().await;
-    let c = &mut Client::connect(&server).await;
+    let c = &mut Client::connect(server.port).await;
     let id = create(c, "data").await;
     let tid = || TransactionalId(s("tx"));
     let group = || GroupId(s("tx-group"));

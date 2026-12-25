@@ -192,7 +192,7 @@ impl Inner {
         live.or_else(|| self.offsets.groups().contains_key(id).then_some(State::Empty))
     }
 
-    /// Drops offsets that nobody has used for `retention`, then unused groups.
+    /// Drops offsets of deleted topics and those that nobody has used for `retention`, then unused groups.
     fn expire(&mut self, now: Instant, now_ms: i64, retention: Duration, catalog: &Catalog) {
         let mut dead = Vec::new();
         for (id, offsets) in self.offsets.groups() {
@@ -212,7 +212,11 @@ impl Inner {
                     c.expires.map_or(old && idle >= retention, |t| t <= now_ms)
                 }
             };
-            let keys: Vec<Key> = offsets.iter().filter(|(k, c)| expired(k.0, c)).map(|(k, _)| *k).collect();
+            let keys: Vec<Key> = offsets
+                .iter()
+                .filter(|(k, c)| catalog.by_id(k.0).is_none() || expired(k.0, c))
+                .map(|(k, _)| *k)
+                .collect();
             if !keys.is_empty() {
                 dead.push((id.clone(), keys));
             }
@@ -237,7 +241,9 @@ pub(crate) fn offset_to_commit(
     metadata: Option<&StrBytes>,
     time: i64,
 ) -> Result<(Key, Committed), ResponseError> {
-    topic.partition(partition).ok_or(ResponseError::UnknownTopicOrPartition)?;
+    if !topic.has(partition) {
+        return Err(ResponseError::UnknownTopicOrPartition);
+    }
     let metadata = metadata.map_or("", |m| m.as_str());
     if metadata.len() > MAX_METADATA {
         return Err(ResponseError::OffsetMetadataTooLarge);
@@ -274,30 +280,52 @@ impl Broker {
     ) -> FindCoordinatorResponse {
         const GROUP: i8 = 0;
         const TRANSACTION: i8 = 1;
-        // Share groups are not planned.
-        let known = [GROUP, TRANSACTION].contains(&r.key_type);
-        let result = if known { Ok(()) } else { Err(ResponseError::InvalidRequest) };
-        let message =
-            result.err().map(|_| StrBytes::from_static_str("Only group and transaction coordinators exist."));
-        let (node, host, port) = match result {
-            Ok(()) => (self.node_id, string(&self.advertised_host), self.advertised_port.into()),
-            Err(_) => (-1, StrBytes::default(), -1),
+        let brokers = self.brokers();
+        let find = |key: &str| {
+            let error = |code, message| Err((code, StrBytes::from_static_str(message)));
+            let node = match r.key_type {
+                GROUP => self.catalog.coordinator(key).unwrap_or(self.node_id),
+                TRANSACTION if self.catalog.is_member() => {
+                    let message = "Transactions do not work in a cluster yet.";
+                    return error(ResponseError::UnsupportedVersion, message);
+                }
+                TRANSACTION => self.node_id,
+                // Share groups are not planned.
+                _ => {
+                    let message = "Only group and transaction coordinators exist.";
+                    return error(ResponseError::InvalidRequest, message);
+                }
+            };
+            match brokers.get(&node) {
+                Some(address) => Ok((BrokerId(node), string(&address.host), address.port.into())),
+                None => error(ResponseError::CoordinatorNotAvailable, "The coordinator has not started yet."),
+            }
         };
+        let nowhere = (BrokerId(-1), StrBytes::default(), -1);
         if version < 4 {
+            let result = find(&r.key);
+            let ((node, host, port), error) = match result {
+                Ok(found) => (found, None),
+                Err(e) => (nowhere, Some(e)),
+            };
             return FindCoordinatorResponse::default()
-                .with_error_code(code(&result))
-                .with_error_message(message)
-                .with_node_id(BrokerId(node))
+                .with_error_code(error.as_ref().map_or(0, |e| e.0.code()))
+                .with_error_message(error.map(|e| e.1))
+                .with_node_id(node)
                 .with_host(host)
                 .with_port(port);
         }
         let coordinators = r.coordinator_keys.into_iter().map(|key| {
+            let ((node, host, port), error) = match find(&key) {
+                Ok(found) => (found, None),
+                Err(e) => (nowhere.clone(), Some(e)),
+            };
             Coordinator::default()
                 .with_key(key)
-                .with_error_code(code(&result))
-                .with_error_message(message.clone())
-                .with_node_id(BrokerId(node))
-                .with_host(host.clone())
+                .with_error_code(error.as_ref().map_or(0, |e| e.0.code()))
+                .with_error_message(error.map(|e| e.1))
+                .with_node_id(node)
+                .with_host(host)
                 .with_port(port)
         });
         FindCoordinatorResponse::default().with_coordinators(coordinators.collect())
@@ -611,7 +639,9 @@ impl Broker {
                 let partitions = t.partitions.iter().map(|p| {
                     let result = (|| {
                         let topic = topic.as_ref().map_err(|e| *e)?;
-                        topic.partition(p.partition_index).ok_or(ResponseError::UnknownTopicOrPartition)?;
+                        if !topic.has(p.partition_index) {
+                            return Err(ResponseError::UnknownTopicOrPartition);
+                        }
                         if subscribed {
                             return Err(ResponseError::GroupSubscribedToTopic);
                         }
@@ -647,7 +677,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let defaults = Defaults { partitions: 1, settings: TopicSettings::default() };
         let catalog = Catalog::open(tmp.path(), defaults).unwrap();
-        let topic = catalog.create("t", 2, Overrides::new(), false).unwrap();
+        let topic = catalog.create("t", 2, vec![], Overrides::new(), false).unwrap();
         let settings = Settings { initial_rebalance_delay: Duration::ZERO, offsets_retention: HOUR };
         let groups = Groups::open(tmp.path(), settings, &catalog).unwrap();
         let mut inner = groups.lock();

@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod catalog;
+pub mod cluster;
 mod compact;
 pub mod config;
 pub mod frame;
@@ -8,6 +9,7 @@ pub mod groups;
 pub mod handlers;
 pub mod journal;
 pub mod log;
+pub mod metadata;
 mod offsets;
 mod pool;
 pub mod raft;

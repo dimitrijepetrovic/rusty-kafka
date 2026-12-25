@@ -1,62 +1,41 @@
-//! Topics and broker-wide state, persisted in `meta.json`.
+//! Topics and their logs on this node, and the metadata in `meta.json`.
 //!
 //! Layout of the data directory:
 //!
 //! ```text
 //! lock                        held while a broker is running
+//! member                      id of this node, if it belongs to a cluster
 //! meta.json                   topics, cluster id, producer id counter
+//! raft.log                    what the cluster has agreed on lately
 //! offsets.log                 what consumer groups have committed
 //! topics/<topic id>/<n>/      the log of partition n
 //! ```
 //!
 //! Directories are named by topic id, so a deleted and recreated topic can never
 //! pick up its predecessor's data.
+//!
+//! In a cluster, `meta.json` says what this node has carried out. So it is known
+//! after a restart which logs must be there, and which are still to be created.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, anyhow, bail, ensure};
 use kafka_protocol::ResponseError;
-use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use crate::cluster::{Proposal, Proposals};
 use crate::config::{Overrides, TopicSettings};
 use crate::log::{Limits, Log, Partition};
-
-/// Producer ids are reserved on disk in blocks, so most requests need no write.
-const PRODUCER_ID_BLOCK: i64 = 1000;
-/// Guards against a typo creating millions of files.
-const MAX_PARTITIONS: i32 = 10_000;
-
-/// An error code plus an explanation for the person at the other end.
-#[derive(Debug)]
-pub struct ApiError(pub ResponseError, pub String);
-
-pub type ApiResult<T> = Result<T, ApiError>;
-
-fn fail<T>(code: ResponseError, message: impl Into<String>) -> ApiResult<T> {
-    Err(ApiError(code, message.into()))
-}
-
-#[derive(Serialize, Deserialize)]
-struct TopicMeta {
-    id: Uuid,
-    partitions: i32,
-    #[serde(default)]
-    config: Overrides,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Meta {
-    cluster_id: String,
-    /// Every producer id below this may have been handed out.
-    producer_ids_reserved: i64,
-    topics: BTreeMap<String, TopicMeta>,
-}
+use crate::metadata::{Address, Command, Metadata, PRODUCER_ID_BLOCK, TopicMeta, fail};
+pub use crate::metadata::{ApiError, ApiResult};
+use crate::raft::{self, NodeId};
 
 pub struct Topic {
     pub name: String,
@@ -64,12 +43,44 @@ pub struct Topic {
     pub overrides: Overrides,
     /// The broker's defaults with `overrides` on top.
     pub settings: TopicSettings,
-    pub partitions: Vec<Arc<Partition>>,
+    /// See [`TopicMeta::leaders`].
+    leaders: Vec<NodeId>,
+    /// One for each partition. `None` for those on other nodes.
+    logs: Vec<Option<Arc<Partition>>>,
 }
 
 impl Topic {
-    pub fn partition(&self, index: i32) -> Option<&Arc<Partition>> {
-        self.partitions.get(usize::try_from(index).ok()?)
+    /// Number of partitions, wherever they are.
+    pub fn len(&self) -> i32 {
+        self.logs.len() as i32
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.logs.is_empty()
+    }
+
+    pub fn has(&self, index: i32) -> bool {
+        (0..self.len()).contains(&index)
+    }
+
+    /// A partition that this node leads.
+    pub fn partition(&self, index: i32) -> Result<&Arc<Partition>, ResponseError> {
+        let log = usize::try_from(index).ok().and_then(|i| self.logs.get(i));
+        log.ok_or(ResponseError::UnknownTopicOrPartition)?.as_ref().ok_or(ResponseError::NotLeaderOrFollower)
+    }
+
+    /// The partitions on this node.
+    pub fn local(&self) -> impl Iterator<Item = (i32, &Arc<Partition>)> {
+        (0..).zip(&self.logs).filter_map(|(i, log)| Some((i, log.as_ref()?)))
+    }
+
+    /// `None` without a cluster.
+    pub fn leader(&self, index: i32) -> Option<NodeId> {
+        self.leaders.get(usize::try_from(index).ok()?).copied()
+    }
+
+    fn matches(&self, meta: &TopicMeta) -> bool {
+        self.overrides == meta.config && self.len() == meta.partitions && self.leaders == meta.leaders
     }
 }
 
@@ -77,320 +88,9 @@ impl Topic {
 struct Live {
     by_name: BTreeMap<String, Arc<Topic>>,
     by_id: HashMap<Uuid, Arc<Topic>>,
-}
-
-struct Admin {
-    meta: Meta,
-    next_producer_id: i64,
-}
-
-#[derive(Debug, Clone)]
-pub struct Defaults {
-    pub partitions: i32,
-    pub settings: TopicSettings,
-}
-
-pub struct Catalog {
-    dir: PathBuf,
-    pub cluster_id: String,
-    pub defaults: Defaults,
-    live: RwLock<Live>,
-    /// Serialises every change. Taken before `live`, never after.
-    admin: Mutex<Admin>,
-    /// Held for its lock on the data directory.
-    _lock: File,
-}
-
-impl Catalog {
-    pub fn open(dir: &Path, defaults: Defaults) -> anyhow::Result<Self> {
-        fs::create_dir_all(dir.join("topics")).with_context(|| format!("creating {}", dir.display()))?;
-        let lock = File::create(dir.join("lock"))?;
-        if lock.try_lock().is_err() {
-            bail!("{} is in use by another broker", dir.display());
-        }
-
-        let path = dir.join("meta.json");
-        let meta = if path.exists() {
-            serde_json::from_slice(&fs::read(&path)?)
-                .with_context(|| format!("parsing {}", path.display()))?
-        } else {
-            if fs::read_dir(dir.join("topics"))?.next().is_some() {
-                bail!("{} holds topics but meta.json is missing", dir.display());
-            }
-            let meta = Meta {
-                cluster_id: Uuid::new_v4().simple().to_string(),
-                producer_ids_reserved: 0,
-                topics: BTreeMap::new(),
-            };
-            save(dir, &meta)?;
-            meta
-        };
-
-        let mut live = Live::default();
-        for (name, t) in &meta.topics {
-            let settings = defaults
-                .settings
-                .with(&t.config)
-                .map_err(|ApiError(_, message)| anyhow!("settings of topic {name}: {message}"))?;
-            let partitions = (0..t.partitions)
-                .map(|i| {
-                    let log = Log::open(&partition_dir(dir, t.id, i), Limits::from(&settings))
-                        .with_context(|| format!("opening {name}-{i}"))?;
-                    Ok(Arc::new(Partition::new(log)))
-                })
-                .collect::<anyhow::Result<_>>()?;
-            let overrides = t.config.clone();
-            live.insert(Topic { name: name.clone(), id: t.id, overrides, settings, partitions });
-        }
-        for entry in fs::read_dir(dir.join("topics"))? {
-            let entry = entry?;
-            let id = entry.file_name().to_str().and_then(|n| Uuid::parse_str(n).ok());
-            if !id.is_some_and(|id| live.by_id.contains_key(&id)) {
-                warn!("{} belongs to no topic, probably left by a crash", entry.path().display());
-            }
-        }
-        info!("opened {} with {} topics", dir.display(), live.by_name.len());
-        Ok(Self {
-            dir: dir.to_owned(),
-            cluster_id: meta.cluster_id.clone(),
-            defaults,
-            live: RwLock::new(live),
-            admin: Mutex::new(Admin { next_producer_id: meta.producer_ids_reserved, meta }),
-            _lock: lock,
-        })
-    }
-
-    pub fn by_name(&self, name: &str) -> Option<Arc<Topic>> {
-        self.live.read().expect("catalog lock").by_name.get(name).cloned()
-    }
-
-    pub fn by_id(&self, id: Uuid) -> Option<Arc<Topic>> {
-        self.live.read().expect("catalog lock").by_id.get(&id).cloned()
-    }
-
-    pub fn all(&self) -> Vec<Arc<Topic>> {
-        self.live.read().expect("catalog lock").by_name.values().cloned().collect()
-    }
-
-    fn admin(&self) -> MutexGuard<'_, Admin> {
-        self.admin.lock().expect("admin lock")
-    }
-
-    /// Creates a topic, or only checks that it could be.
-    pub fn create(
-        &self,
-        name: &str,
-        partitions: i32,
-        overrides: Overrides,
-        dry_run: bool,
-    ) -> ApiResult<Uuid> {
-        check_name(name)?;
-        let settings = self.defaults.settings.with(&overrides)?;
-        check_partition_count(partitions)?;
-        let mut admin = self.admin();
-        if admin.meta.topics.contains_key(name) {
-            return fail(ResponseError::TopicAlreadyExists, format!("Topic '{name}' already exists."));
-        }
-        // Kafka refuses these because its metric names cannot tell them apart.
-        let canonical = name.replace('.', "_");
-        if let Some(other) = admin.meta.topics.keys().find(|k| k.replace('.', "_") == canonical) {
-            return fail(
-                ResponseError::InvalidTopicException,
-                format!("Topic '{name}' collides with existing topic: {other}"),
-            );
-        }
-        if dry_run {
-            return Ok(Uuid::nil());
-        }
-
-        let id = Uuid::new_v4();
-        let topic_dir = self.dir.join("topics").join(id.to_string());
-        let undo = || drop(fs::remove_dir_all(&topic_dir));
-        fs::create_dir(&topic_dir).map_err(storage)?;
-        let logs = self.create_logs(id, 0..partitions, &settings).inspect_err(|_| undo())?;
-        // Logs first: metadata must never name a partition that is not there.
-        let topic = TopicMeta { id, partitions, config: overrides.clone() };
-        admin.meta.topics.insert(name.to_owned(), topic);
-        if let Err(e) = save(&self.dir, &admin.meta) {
-            admin.meta.topics.remove(name);
-            undo();
-            return Err(storage(e));
-        }
-        self.live.write().expect("catalog lock").insert(Topic {
-            name: name.to_owned(),
-            id,
-            overrides,
-            settings,
-            partitions: logs,
-        });
-        info!("created topic {name} with {partitions} partitions");
-        Ok(id)
-    }
-
-    /// Raises the number of partitions to `total`.
-    pub fn grow(&self, name: &str, total: i32, dry_run: bool) -> ApiResult<()> {
-        let mut admin = self.admin();
-        let Some(old) = self.by_name(name) else {
-            return fail(
-                ResponseError::UnknownTopicOrPartition,
-                "This server does not host this topic-partition.",
-            );
-        };
-        let current = old.partitions.len() as i32;
-        if total <= current {
-            return fail(
-                ResponseError::InvalidPartitions,
-                format!("Topic '{name}' has {current} partitions; the new count {total} must be higher."),
-            );
-        }
-        check_partition_count(total)?;
-        if dry_run {
-            return Ok(());
-        }
-        let mut partitions = old.partitions.clone();
-        partitions.extend(self.create_logs(old.id, current..total, &old.settings)?);
-        admin.meta.topics.get_mut(name).expect("live topics are in meta").partitions = total;
-        if let Err(e) = save(&self.dir, &admin.meta) {
-            admin.meta.topics.get_mut(name).expect("just updated").partitions = current;
-            self.remove_logs(old.id, current..total);
-            return Err(storage(e));
-        }
-        self.live.write().expect("catalog lock").insert(Topic {
-            name: name.to_owned(),
-            id: old.id,
-            overrides: old.overrides.clone(),
-            settings: old.settings.clone(),
-            partitions,
-        });
-        Ok(())
-    }
-
-    /// Changes a topic's settings. `change` gets the current overrides to edit.
-    pub fn alter(
-        &self,
-        name: &str,
-        change: impl FnOnce(&mut Overrides, &TopicSettings) -> ApiResult<()>,
-        dry_run: bool,
-    ) -> ApiResult<()> {
-        let mut admin = self.admin();
-        let Some(old) = self.by_name(name) else {
-            return fail(
-                ResponseError::UnknownTopicOrPartition,
-                format!("The topic '{name}' does not exist."),
-            );
-        };
-        let mut overrides = old.overrides.clone();
-        change(&mut overrides, &old.settings)?;
-        let settings = self.defaults.settings.with(&overrides)?;
-        if dry_run {
-            return Ok(());
-        }
-        admin.meta.topics.get_mut(name).expect("live topics are in meta").config = overrides.clone();
-        if let Err(e) = save(&self.dir, &admin.meta) {
-            admin.meta.topics.get_mut(name).expect("just updated").config = old.overrides.clone();
-            return Err(storage(e));
-        }
-        for partition in &old.partitions {
-            partition.log().set_limits(Limits::from(&settings));
-        }
-        info!("settings of topic {name} are now {overrides:?}");
-        self.live.write().expect("catalog lock").insert(Topic {
-            name: name.to_owned(),
-            id: old.id,
-            overrides,
-            settings,
-            partitions: old.partitions.clone(),
-        });
-        Ok(())
-    }
-
-    pub fn delete(&self, topic: &Topic) -> ApiResult<()> {
-        let mut admin = self.admin();
-        let current = admin.meta.topics.get(&topic.name).map(|t| t.id);
-        if current != Some(topic.id) {
-            return fail(
-                ResponseError::UnknownTopicOrPartition,
-                "This server does not host this topic-partition.",
-            );
-        }
-        let meta = admin.meta.topics.remove(&topic.name).expect("checked above");
-        if let Err(e) = save(&self.dir, &admin.meta) {
-            admin.meta.topics.insert(topic.name.clone(), meta);
-            return Err(storage(e));
-        }
-        {
-            let mut live = self.live.write().expect("catalog lock");
-            live.by_name.remove(&topic.name);
-            live.by_id.remove(&topic.id);
-        }
-        // `topic` may be from before a partition was added, but those are new and
-        // compacting them takes no time.
-        topic.partitions.iter().for_each(|p| p.stop_and_wait());
-        // The topic is gone either way; a failure here only leaks disk space.
-        let dir = self.dir.join("topics").join(topic.id.to_string());
-        if let Err(e) = fs::remove_dir_all(&dir) {
-            error!("removing {}: {e}", dir.display());
-        }
-        info!("deleted topic {}", topic.name);
-        Ok(())
-    }
-
-    fn create_logs(
-        &self,
-        id: Uuid,
-        range: std::ops::Range<i32>,
-        settings: &TopicSettings,
-    ) -> ApiResult<Vec<Arc<Partition>>> {
-        let limits = Limits::from(settings);
-        let created = range
-            .clone()
-            .map(|i| Ok(Arc::new(Partition::new(Log::create(&partition_dir(&self.dir, id, i), limits)?))))
-            .collect::<anyhow::Result<Vec<_>>>()
-            .and_then(|logs| {
-                File::open(self.dir.join("topics").join(id.to_string()))?.sync_all()?;
-                File::open(self.dir.join("topics"))?.sync_all()?;
-                Ok(logs)
-            });
-        created.map_err(|e| {
-            // Otherwise a second attempt would trip over these directories.
-            self.remove_logs(id, range);
-            storage(e)
-        })
-    }
-
-    /// Cleans up logs that were created but never became part of a topic.
-    fn remove_logs(&self, id: Uuid, range: std::ops::Range<i32>) {
-        for i in range {
-            let _ = fs::remove_dir_all(partition_dir(&self.dir, id, i));
-        }
-    }
-
-    /// A producer id never handed out before, not even before a crash.
-    pub fn new_producer_id(&self) -> ApiResult<i64> {
-        let mut admin = self.admin();
-        if admin.next_producer_id == admin.meta.producer_ids_reserved {
-            admin.meta.producer_ids_reserved += PRODUCER_ID_BLOCK;
-            if let Err(e) = save(&self.dir, &admin.meta) {
-                admin.meta.producer_ids_reserved -= PRODUCER_ID_BLOCK;
-                return Err(storage(e));
-            }
-        }
-        admin.next_producer_id += 1;
-        Ok(admin.next_producer_id - 1)
-    }
-
-    /// Forces every log to disk, for a clean shutdown.
-    pub fn sync(&self) {
-        let topics = self.all();
-        topics.iter().flat_map(|t| &t.partitions).for_each(|p| p.stop());
-        for topic in topics {
-            for (i, p) in topic.partitions.iter().enumerate() {
-                if let Err(e) = p.log().sync() {
-                    error!("syncing {}-{i}: {e}", topic.name);
-                }
-            }
-        }
-    }
+    /// Copies, for requests that must not wait for a change to reach the disk.
+    cluster_id: String,
+    brokers: BTreeMap<NodeId, Address>,
 }
 
 impl Live {
@@ -401,17 +101,474 @@ impl Live {
     }
 }
 
-fn partition_dir(dir: &Path, id: Uuid, index: i32) -> PathBuf {
-    dir.join("topics").join(id.to_string()).join(index.to_string())
+#[derive(Debug, Clone)]
+pub struct Defaults {
+    pub partitions: i32,
+    pub settings: TopicSettings,
 }
 
-fn storage(e: impl Into<anyhow::Error>) -> ApiError {
-    let e = e.into();
-    error!("storage error: {e:#}");
-    ApiError(ResponseError::KafkaStorageError, "Disk error; see the broker's log.".into())
+/// What a node of a cluster needs to know about it.
+struct Member {
+    id: NodeId,
+    nodes: Vec<NodeId>,
+    proposals: Arc<Proposals>,
 }
 
-fn save(dir: &Path, meta: &Meta) -> anyhow::Result<()> {
+pub struct Catalog {
+    dir: PathBuf,
+    pub defaults: Defaults,
+    member: Option<Member>,
+    live: RwLock<Live>,
+    /// Locked during every change. Taken before `live`, never after.
+    state: Mutex<Metadata>,
+    /// Reserved, but not yet handed out.
+    producer_ids: Mutex<Range<i64>>,
+    /// Held for its lock on the data directory.
+    _lock: File,
+}
+
+impl Catalog {
+    /// For a broker on its own.
+    pub fn open(dir: &Path, defaults: Defaults) -> anyhow::Result<Self> {
+        Self::open_as(dir, defaults, None)
+    }
+
+    /// For node `id` of a cluster of `nodes`. Changes wait for [`crate::cluster::Cluster`].
+    pub fn open_member(
+        dir: &Path,
+        defaults: Defaults,
+        id: NodeId,
+        nodes: impl Iterator<Item = NodeId>,
+    ) -> anyhow::Result<Self> {
+        let member = Member { id, nodes: nodes.collect(), proposals: Arc::default() };
+        Self::open_as(dir, defaults, Some(member))
+    }
+
+    fn open_as(dir: &Path, defaults: Defaults, member: Option<Member>) -> anyhow::Result<Self> {
+        fs::create_dir_all(dir.join("topics")).with_context(|| format!("creating {}", dir.display()))?;
+        let lock = File::create(dir.join("lock"))?;
+        if lock.try_lock().is_err() {
+            bail!("{} is in use by another broker", dir.display());
+        }
+
+        let path = dir.join("meta.json");
+        let fresh = !path.exists();
+        check_owner(dir, member.as_ref().map(|m| m.id), fresh)?;
+        let state: Metadata = if fresh {
+            let used = fs::read_dir(dir.join("topics"))?.next().is_some();
+            if used || dir.join(raft::store::FILE).exists() {
+                bail!("{} has been used but meta.json is missing", dir.display());
+            }
+            let mut state = Metadata::default();
+            if member.is_none() {
+                state.cluster_id = Uuid::new_v4().simple().to_string();
+            }
+            save(dir, &state)?;
+            state
+        } else {
+            serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("parsing {}", path.display()))?
+        };
+
+        let catalog = Self {
+            dir: dir.to_owned(),
+            defaults,
+            member,
+            live: RwLock::default(),
+            state: Mutex::default(),
+            producer_ids: Mutex::new(0..0),
+            _lock: lock,
+        };
+        let mut live =
+            Live { cluster_id: state.cluster_id.clone(), brokers: state.brokers.clone(), ..Live::default() };
+        for (name, meta) in &state.topics {
+            let open = |i, limits| {
+                Log::open(&catalog.partition_dir(meta.id, i), limits)
+                    .with_context(|| format!("opening {name}-{i}"))
+            };
+            live.insert(catalog.topic(name, meta, open)?);
+        }
+        for entry in fs::read_dir(dir.join("topics"))? {
+            let entry = entry?;
+            let id = entry.file_name().to_str().and_then(|n| Uuid::parse_str(n).ok());
+            if !id.is_some_and(|id| live.by_id.contains_key(&id)) {
+                warn!("{} belongs to no topic, probably left by a crash", entry.path().display());
+            }
+        }
+        info!("opened {} with {} topics", dir.display(), live.by_name.len());
+        *catalog.live.write().expect("catalog lock") = live;
+        *catalog.state() = state;
+        Ok(catalog)
+    }
+
+    /// Builds a topic, with `log` providing the partitions that belong on this node.
+    fn topic(
+        &self,
+        name: &str,
+        meta: &TopicMeta,
+        mut log: impl FnMut(i32, Limits) -> anyhow::Result<Log>,
+    ) -> anyhow::Result<Topic> {
+        let settings = self
+            .defaults
+            .settings
+            .with(&meta.config)
+            .map_err(|ApiError(_, message)| anyhow!("settings of topic {name}: {message}"))?;
+        let old = self.by_id(meta.id);
+        let me = self.member.as_ref().map(|m| m.id);
+        let mut logs = Vec::with_capacity(meta.partitions as usize);
+        for i in 0..meta.partitions {
+            logs.push(if let Some(open) = old.as_ref().and_then(|t| t.partition(i).ok()) {
+                Some(Arc::clone(open))
+            } else if meta.leaders.get(i as usize).copied() == me {
+                Some(Arc::new(Partition::new(log(i, Limits::from(&settings))?)))
+            } else {
+                None
+            });
+        }
+        Ok(Topic {
+            name: name.to_owned(),
+            id: meta.id,
+            overrides: meta.config.clone(),
+            settings,
+            leaders: meta.leaders.clone(),
+            logs,
+        })
+    }
+
+    fn live(&self) -> RwLockReadGuard<'_, Live> {
+        self.live.read().expect("catalog lock")
+    }
+
+    fn state(&self) -> MutexGuard<'_, Metadata> {
+        self.state.lock().expect("metadata lock")
+    }
+
+    pub fn by_name(&self, name: &str) -> Option<Arc<Topic>> {
+        self.live().by_name.get(name).cloned()
+    }
+
+    pub fn by_id(&self, id: Uuid) -> Option<Arc<Topic>> {
+        self.live().by_id.get(&id).cloned()
+    }
+
+    pub fn all(&self) -> Vec<Arc<Topic>> {
+        self.live().by_name.values().cloned().collect()
+    }
+
+    pub fn cluster_id(&self) -> String {
+        self.live().cluster_id.clone()
+    }
+
+    /// All brokers of the cluster, running or not. Empty without a cluster.
+    pub fn brokers(&self) -> BTreeMap<NodeId, Address> {
+        self.live().brokers.clone()
+    }
+
+    pub fn metadata(&self) -> Metadata {
+        self.state().clone()
+    }
+
+    pub fn is_member(&self) -> bool {
+        self.member.is_some()
+    }
+
+    pub(crate) fn proposals(&self) -> Option<&Arc<Proposals>> {
+        self.member.as_ref().map(|m| &m.proposals)
+    }
+
+    /// The node that looks after a consumer group. It is always the same one, since
+    /// what it knows about the group is not replicated.
+    pub fn coordinator(&self, group: &str) -> Option<NodeId> {
+        let nodes = &self.member.as_ref()?.nodes;
+        Some(nodes[crc32c::crc32c(group.as_bytes()) as usize % nodes.len()])
+    }
+
+    /// Makes this broker known to the cluster. Afterwards, this node knows
+    /// everything that was agreed on before. Keeps trying until dropped.
+    pub async fn join(&self, address: Address) {
+        let Some(member) = &self.member else { return };
+        let command =
+            Command::Register { node: member.id, address, cluster_id: Uuid::new_v4().simple().to_string() };
+        while let Err(ApiError(_, message)) = member.proposals.submit(command.clone()).await {
+            warn!("could not join the cluster yet: {message}");
+        }
+        info!("joined cluster {} as node {}", self.cluster_id(), member.id);
+    }
+
+    /// Carries out a command, on all nodes if there is a cluster. May block for long.
+    fn execute(&self, command: Command) -> ApiResult<i64> {
+        if let Some(proposals) = self.proposals() {
+            return Handle::current().block_on(proposals.submit(command));
+        }
+        let mut state = self.state();
+        let mut next = state.clone();
+        let result = next.apply(&command)?;
+        self.realise(&mut state, next).map_err(|e| {
+            error!("storage error: {e:#}");
+            ApiError(ResponseError::KafkaStorageError, "Disk error; see the broker's log.".into())
+        })?;
+        Ok(result)
+    }
+
+    /// As `execute`, but only finds out whether it would work.
+    fn rehearse(&self, command: &Command) -> ApiResult<i64> {
+        self.metadata().apply(command)
+    }
+
+    /// Carries out what the cluster has agreed on, unless that was done before a
+    /// restart. An error means that this node differs from the others now.
+    pub(crate) fn commit(
+        &self,
+        index: u64,
+        proposal: Option<Proposal>,
+    ) -> anyhow::Result<Option<ApiResult<i64>>> {
+        let mut state = self.state();
+        if index <= state.applied {
+            return Ok(None);
+        }
+        ensure!(index == state.applied + 1, "entry {index} follows {}", state.applied);
+        let Some(Proposal { id, command }) = proposal else {
+            state.applied = index;
+            return Ok(None);
+        };
+        let mut next = state.clone();
+        next.applied = index;
+        if !next.remember(id) {
+            *state = next;
+            // Its result has been passed on, unless that was part of a snapshot.
+            return Ok(Some(fail(ResponseError::RequestTimedOut, "The outcome is not known.")));
+        }
+        let result = next.apply(&command);
+        match result {
+            Ok(_) => self.realise(&mut state, next)?,
+            // Need not be saved: it would fail in the same way again.
+            Err(_) => *state = next,
+        }
+        Ok(Some(result))
+    }
+
+    /// Skips to a later state of the cluster.
+    pub(crate) fn restore(&self, next: &Metadata) -> anyhow::Result<()> {
+        let mut state = self.state();
+        if next.applied > state.applied {
+            self.realise(&mut state, next.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Makes `next` the current state, and creates and deletes logs accordingly.
+    /// After an error everything is as before.
+    fn realise(&self, state: &mut Metadata, next: Metadata) -> anyhow::Result<()> {
+        // Logs first: metadata must never name a partition that is not there.
+        let mut created = Vec::new();
+        let changed = self.prepare(&next, &mut created).and_then(|changed| {
+            save(&self.dir, &next)?;
+            Ok(changed)
+        });
+        let changed = changed.inspect_err(|_| {
+            for dir in &created {
+                let _ = fs::remove_dir_all(dir);
+            }
+        })?;
+        *state = next;
+
+        for topic in &changed {
+            let limits = Limits::from(&topic.settings);
+            topic.local().for_each(|(_, p)| p.log().set_limits(limits));
+            info!("topic {}: {} partitions, settings {:?}", topic.name, topic.len(), topic.overrides);
+        }
+        let mut gone = Vec::new();
+        {
+            let mut live = self.live.write().expect("catalog lock");
+            live.by_name.retain(|name, topic| {
+                let keep = state.topics.get(name).is_some_and(|meta| meta.id == topic.id);
+                if !keep {
+                    gone.push(Arc::clone(topic));
+                }
+                keep
+            });
+            gone.iter().for_each(|topic| drop(live.by_id.remove(&topic.id)));
+            changed.into_iter().for_each(|topic| live.insert(topic));
+            live.cluster_id.clone_from(&state.cluster_id);
+            live.brokers.clone_from(&state.brokers);
+        }
+        for topic in gone {
+            topic.local().for_each(|(_, p)| p.stop_and_wait());
+            // The topic is gone either way; a failure here only leaks disk space.
+            let dir = self.topic_dir(topic.id);
+            match fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() != ErrorKind::NotFound => error!("removing {}: {e}", dir.display()),
+                _ => {}
+            }
+            info!("deleted topic {}", topic.name);
+        }
+        Ok(())
+    }
+
+    /// Topics that are new or different in `next`. Lists directories in `created`
+    /// before creating them.
+    fn prepare(&self, next: &Metadata, created: &mut Vec<PathBuf>) -> anyhow::Result<Vec<Topic>> {
+        let mut changed = Vec::new();
+        for (name, meta) in &next.topics {
+            if self.by_id(meta.id).is_some_and(|t| t.matches(meta)) {
+                continue;
+            }
+            let dir = self.topic_dir(meta.id);
+            let before = created.len();
+            let topic = self.topic(name, meta, |i, limits| {
+                if !dir.exists() {
+                    created.push(dir.clone());
+                    fs::create_dir(&dir)?;
+                }
+                let dir = self.partition_dir(meta.id, i);
+                remove_unused(&dir)?;
+                created.push(dir.clone());
+                Log::create(&dir, limits)
+            })?;
+            if created.len() > before {
+                File::open(&dir)?.sync_all()?;
+                File::open(self.dir.join("topics"))?.sync_all()?;
+            }
+            changed.push(topic);
+        }
+        Ok(changed)
+    }
+
+    /// Creates a topic, or only checks that it could be. `assignment` can name the
+    /// node for each partition.
+    pub fn create(
+        &self,
+        name: &str,
+        partitions: i32,
+        assignment: Vec<NodeId>,
+        overrides: Overrides,
+        dry_run: bool,
+    ) -> ApiResult<Uuid> {
+        check_name(name)?;
+        self.defaults.settings.with(&overrides)?;
+        let id = if dry_run { Uuid::nil() } else { Uuid::new_v4() };
+        let command =
+            Command::Create { name: name.to_owned(), id, partitions, config: overrides, assignment };
+        if dry_run { self.rehearse(&command) } else { self.execute(command) }.map(|_| id)
+    }
+
+    /// Raises the number of partitions to `total`.
+    pub fn grow(&self, name: &str, total: i32, assignment: Vec<NodeId>, dry_run: bool) -> ApiResult<()> {
+        let command = Command::Grow { name: name.to_owned(), total, assignment };
+        if dry_run { self.rehearse(&command) } else { self.execute(command) }.map(drop)
+    }
+
+    /// Changes a topic's settings. `change` gets the current overrides to edit.
+    pub fn alter(
+        &self,
+        name: &str,
+        change: impl Fn(&mut Overrides, &TopicSettings) -> ApiResult<()>,
+        dry_run: bool,
+    ) -> ApiResult<()> {
+        loop {
+            let Some(topic) = self.by_name(name) else {
+                return fail(
+                    ResponseError::UnknownTopicOrPartition,
+                    format!("The topic '{name}' does not exist."),
+                );
+            };
+            let mut new = topic.overrides.clone();
+            change(&mut new, &topic.settings)?;
+            self.defaults.settings.with(&new)?;
+            if dry_run {
+                return Ok(());
+            }
+            match self.execute(Command::Configure { id: topic.id, old: topic.overrides.clone(), new }) {
+                // Someone else was faster, and this node knows about it by now.
+                Err(ApiError(ResponseError::InvalidUpdateVersion, _)) => {}
+                result => return result.map(drop),
+            }
+        }
+    }
+
+    pub fn delete(&self, topic: &Topic) -> ApiResult<()> {
+        self.execute(Command::Delete { id: topic.id }).map(drop)
+    }
+
+    /// A producer id never handed out before, not even before a crash.
+    pub fn new_producer_id(&self) -> ApiResult<i64> {
+        let mut ids = self.producer_ids.lock().expect("producer ids lock");
+        if ids.is_empty() {
+            let first = self.execute(Command::ReserveProducerIds)?;
+            *ids = first..first + PRODUCER_ID_BLOCK;
+        }
+        Ok(ids.next().expect("just filled"))
+    }
+
+    /// Forces every log to disk, for a clean shutdown.
+    pub fn sync(&self) {
+        let topics = self.all();
+        topics.iter().flat_map(|t| t.local()).for_each(|(_, p)| p.stop());
+        for topic in topics {
+            for (i, p) in topic.local() {
+                if let Err(e) = p.log().sync() {
+                    error!("syncing {}-{i}: {e}", topic.name);
+                }
+            }
+        }
+    }
+
+    fn topic_dir(&self, id: Uuid) -> PathBuf {
+        self.dir.join("topics").join(id.to_string())
+    }
+
+    fn partition_dir(&self, id: Uuid, index: i32) -> PathBuf {
+        self.topic_dir(id).join(index.to_string())
+    }
+}
+
+/// Makes sure that a data directory is not used by another node, or by a single
+/// broker after it was part of a cluster. Neither would know about its contents.
+fn check_owner(dir: &Path, me: Option<NodeId>, fresh: bool) -> anyhow::Result<()> {
+    let owner = match fs::read_to_string(dir.join("member")) {
+        Ok(id) => Some(id.trim().parse::<NodeId>().context("parsing the file `member`")?),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    match (owner, me) {
+        (None, Some(me)) if fresh => {
+            replace_file(dir, "member", format!("{me}\n").as_bytes())?;
+        }
+        (None, Some(_)) => bail!(
+            "{} belongs to a broker without a cluster, which cannot be converted. Start with an empty directory",
+            dir.display()
+        ),
+        (Some(owner), None) => {
+            bail!("{} belongs to node {owner} of a cluster, but no cluster was given", dir.display());
+        }
+        (Some(owner), Some(me)) => {
+            ensure!(owner == me, "{} belongs to node {owner}, not to node {me}", dir.display());
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+/// Removes what a crash has left of creating a log, but never any records.
+fn remove_unused(dir: &Path) -> anyhow::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        ensure!(
+            entry.metadata()?.len() == 0,
+            "{} has data, but meta.json does not mention it",
+            entry.path().display()
+        );
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+fn save(dir: &Path, meta: &Metadata) -> anyhow::Result<()> {
     replace_file(dir, "meta.json", &serde_json::to_vec_pretty(meta)?)?;
     Ok(())
 }
@@ -439,16 +596,6 @@ pub fn check_name(name: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn check_partition_count(n: i32) -> ApiResult<()> {
-    if (1..=MAX_PARTITIONS).contains(&n) {
-        return Ok(());
-    }
-    fail(
-        ResponseError::InvalidPartitions,
-        format!("Number of partitions must be between 1 and {MAX_PARTITIONS}, not {n}."),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,8 +610,8 @@ mod tests {
         let c = Catalog::open(tmp.path(), defaults()).unwrap();
         assert!(Catalog::open(tmp.path(), defaults()).is_err(), "second broker on the same directory");
         let mut config = Overrides::from([("max.message.bytes".into(), "5".into())]);
-        let id = c.create("a.b", 2, config.clone(), false).unwrap();
-        c.grow("a.b", 3, false).unwrap();
+        let id = c.create("a.b", 2, vec![], config.clone(), false).unwrap();
+        c.grow("a.b", 3, vec![], false).unwrap();
         let change = |o: &mut Overrides, value: &str| {
             o.insert("retention.ms".into(), value.into());
             Ok(())
@@ -474,17 +621,17 @@ mod tests {
         assert_eq!(c.by_id(id).unwrap().overrides, config);
         c.alter("a.b", |o, _| change(o, "7"), false).unwrap();
         change(&mut config, "7").unwrap();
-        c.create("gone", 1, Overrides::new(), false).unwrap();
+        c.create("gone", 1, vec![], Overrides::new(), false).unwrap();
         c.delete(&c.by_name("gone").unwrap()).unwrap();
         let producer = c.new_producer_id().unwrap();
-        let cluster = c.cluster_id.clone();
+        let cluster = c.cluster_id();
         drop(c);
 
         let c = Catalog::open(tmp.path(), defaults()).unwrap();
-        assert_eq!(c.cluster_id, cluster);
+        assert_eq!(c.cluster_id(), cluster);
         assert_eq!(c.all().len(), 1);
         let t = c.by_id(id).unwrap();
-        assert_eq!((t.name.as_str(), t.partitions.len(), &t.overrides), ("a.b", 3, &config));
+        assert_eq!((t.name.as_str(), t.len(), &t.overrides), ("a.b", 3, &config));
         assert_eq!((t.settings.max_message_bytes, t.settings.retention_ms), (5, 7));
         assert!(c.new_producer_id().unwrap() > producer);
         assert_eq!(fs::read_dir(tmp.path().join("topics")).unwrap().count(), 1);
@@ -494,7 +641,7 @@ mod tests {
     fn bad_topics_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let c = Catalog::open(tmp.path(), defaults()).unwrap();
-        let create = |name: &str, n| c.create(name, n, Overrides::new(), false).map_err(|e| e.0);
+        let create = |name: &str, n| c.create(name, n, vec![], Overrides::new(), false).map_err(|e| e.0);
         create("a.b", 1).unwrap();
         assert_eq!(create("a.b", 1), Err(ResponseError::TopicAlreadyExists));
         assert_eq!(create("a_b", 1), Err(ResponseError::InvalidTopicException));
@@ -507,13 +654,123 @@ mod tests {
     fn missing_metadata_or_log_stops_startup() {
         let tmp = tempfile::tempdir().unwrap();
         let c = Catalog::open(tmp.path(), defaults()).unwrap();
-        let id = c.create("t", 1, Overrides::new(), false).unwrap();
+        let id = c.create("t", 1, vec![], Overrides::new(), false).unwrap();
         drop(c);
         let meta = fs::read(tmp.path().join("meta.json")).unwrap();
         fs::remove_file(tmp.path().join("meta.json")).unwrap();
         assert!(Catalog::open(tmp.path(), defaults()).is_err());
         fs::write(tmp.path().join("meta.json"), meta).unwrap();
-        fs::remove_dir_all(partition_dir(tmp.path(), id, 0)).unwrap();
+        fs::remove_dir_all(tmp.path().join("topics").join(id.to_string()).join("0")).unwrap();
         assert!(Catalog::open(tmp.path(), defaults()).is_err());
+    }
+
+    fn member(dir: &Path, id: NodeId) -> anyhow::Result<Catalog> {
+        let defaults = Defaults { partitions: 1, settings: TopicSettings::default() };
+        Catalog::open_member(dir, defaults, id, 1..=3)
+    }
+
+    fn proposal(command: Command) -> Option<Proposal> {
+        Some(Proposal { id: Uuid::new_v4(), command })
+    }
+
+    fn register(node: NodeId) -> Option<Proposal> {
+        let address = Address { host: "h".into(), port: 1 };
+        proposal(Command::Register { node, address, cluster_id: "c".into() })
+    }
+
+    fn creation(name: &str, id: Uuid, assignment: Vec<NodeId>) -> Option<Proposal> {
+        let partitions = assignment.len() as i32;
+        let config = Overrides::new();
+        proposal(Command::Create { name: name.into(), id, partitions, config, assignment })
+    }
+
+    #[test]
+    fn a_member_can_repeat_what_it_did_before_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let create = creation("t", id, vec![1, 2, 1]);
+        let log = [
+            register(1),
+            None,
+            register(2),
+            create.clone(),
+            // Fails, and so is not saved by itself.
+            creation("t", Uuid::new_v4(), vec![1]),
+            proposal(Command::Delete { id }),
+            // Arrived twice. The topic must stay deleted.
+            create,
+            creation("u", Uuid::new_v4(), vec![2, 1]),
+        ];
+        let c = member(tmp.path(), 1).unwrap();
+        for (i, entry) in log.iter().enumerate() {
+            c.commit(i as u64 + 1, entry.clone()).unwrap();
+            if let Some(t) = c.by_name("t") {
+                assert_eq!(t.local().map(|(i, _)| i).collect::<Vec<_>>(), [0, 2]);
+                assert_eq!(t.partition(1).err(), Some(ResponseError::NotLeaderOrFollower));
+                assert_eq!(t.partition(3).err(), Some(ResponseError::UnknownTopicOrPartition));
+            }
+        }
+        let state = c.metadata();
+        assert_eq!(state.topics.keys().collect::<Vec<_>>(), ["u"]);
+        assert!(!c.topic_dir(id).exists());
+        assert!(c.commit(20, None).is_err(), "a gap went unnoticed");
+
+        // Another node can take over the result at once.
+        let other = tempfile::tempdir().unwrap();
+        let o = member(other.path(), 2).unwrap();
+        o.restore(&state).unwrap();
+        assert_eq!(o.by_name("u").unwrap().local().map(|(i, _)| i).collect::<Vec<_>>(), [0]);
+        assert_eq!(o.cluster_id(), "c");
+
+        // The file can lag behind memory, but following the log again leads to the same.
+        for known in 0..log.len() {
+            let tmp = tempfile::tempdir().unwrap();
+            let c = member(tmp.path(), 1).unwrap();
+            let follow = |c: &Catalog| {
+                for (i, entry) in log.iter().enumerate() {
+                    c.commit(i as u64 + 1, entry.clone()).unwrap();
+                }
+            };
+            log[..known].iter().enumerate().for_each(|(i, e)| drop(c.commit(i as u64 + 1, e.clone())));
+            drop(c);
+            let c = member(tmp.path(), 1).unwrap();
+            follow(&c);
+            assert_eq!(c.metadata(), state);
+        }
+    }
+
+    #[test]
+    fn leftovers_of_a_crash_are_replaced_unless_they_have_data() {
+        for data in ["", "x"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let c = member(tmp.path(), 1).unwrap();
+            c.commit(1, register(1)).unwrap();
+            let id = Uuid::new_v4();
+            let left = c.partition_dir(id, 0);
+            fs::create_dir_all(&left).unwrap();
+            fs::write(left.join("00000000000000000000.log"), data).unwrap();
+            let result = c.commit(2, creation("t", id, vec![1]));
+            assert_eq!(result.is_ok(), data.is_empty());
+            assert_eq!(c.by_name("t").is_some(), data.is_empty());
+            assert!(left.exists());
+        }
+    }
+
+    #[test]
+    fn data_directories_cannot_be_mixed_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        drop(member(tmp.path(), 1).unwrap());
+        assert!(member(tmp.path(), 1).is_ok());
+        assert!(member(tmp.path(), 2).is_err());
+        let defaults = Defaults { partitions: 1, settings: TopicSettings::default() };
+        assert!(Catalog::open(tmp.path(), defaults.clone()).is_err());
+        fs::write(tmp.path().join("raft.log"), "").unwrap();
+        fs::remove_file(tmp.path().join("meta.json")).unwrap();
+        assert!(member(tmp.path(), 1).is_err());
+
+        let single = tempfile::tempdir().unwrap();
+        drop(Catalog::open(single.path(), defaults.clone()).unwrap());
+        assert!(member(single.path(), 1).is_err());
+        assert!(Catalog::open(single.path(), defaults).is_ok());
     }
 }

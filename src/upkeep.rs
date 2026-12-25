@@ -22,13 +22,13 @@ impl Broker {
         );
     }
 
-    async fn repeat(self: &Arc<Self>, interval: Duration, job: fn(&Topic, usize, &Partition)) {
+    async fn repeat(self: &Arc<Self>, interval: Duration, job: fn(&Topic, i32, &Partition)) {
         loop {
             sleep(interval).await;
             let broker = Arc::clone(self);
             let round = spawn_blocking(move || {
                 for topic in broker.catalog.all() {
-                    for (i, partition) in topic.partitions.iter().enumerate() {
+                    for (i, partition) in topic.local() {
                         job(&topic, i, partition);
                     }
                 }
@@ -40,7 +40,7 @@ impl Broker {
     }
 }
 
-fn apply_retention(topic: &Topic, index: usize, partition: &Partition) {
+fn apply_retention(topic: &Topic, index: i32, partition: &Partition) {
     match partition.apply_retention(&topic.settings, now_ms()) {
         Ok(0) => {}
         Ok(count) => {
@@ -54,7 +54,7 @@ fn apply_retention(topic: &Topic, index: usize, partition: &Partition) {
     }
 }
 
-fn compact(topic: &Topic, index: usize, partition: &Partition) {
+fn compact(topic: &Topic, index: i32, partition: &Partition) {
     if !topic.settings.compact {
         return;
     }

@@ -1,5 +1,6 @@
 //! One function per supported API: decoded request in, response out.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,11 +32,13 @@ use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::batch::{BatchHeader, validate, validate_keys};
-use crate::catalog::{ApiError, Catalog, Topic, check_name};
+use crate::catalog::{ApiError, ApiResult, Catalog, Topic, check_name};
 use crate::config::{CLEANUP_POLICY, Kind, Overrides, SETTINGS, TopicSettings, list};
 use crate::group::Client;
 use crate::groups::Groups;
 use crate::log::LEADER_EPOCH;
+use crate::metadata::Address;
+use crate::raft::NodeId;
 use crate::transactions::Transactions;
 
 /// What clients may send. Anything else is refused at the connection.
@@ -83,7 +86,7 @@ const READ_COMMITTED: i8 = 1;
 const TOPIC_RESOURCE: i8 = 2;
 
 pub struct Broker {
-    pub catalog: Catalog,
+    pub catalog: Arc<Catalog>,
     pub groups: Groups,
     pub transactions: Transactions,
     pub node_id: i32,
@@ -230,7 +233,7 @@ impl Broker {
         let mut batches = Vec::new();
         for (t, topic) in request.topic_data.iter().zip(&topics) {
             let Ok(topic) = topic else { continue };
-            for p in t.partition_data.iter().filter(|p| acks_valid && topic.partition(p.index).is_some()) {
+            for p in t.partition_data.iter().filter(|p| acks_valid && topic.partition(p.index).is_ok()) {
                 let header = p.records.as_ref().and_then(|r| BatchHeader::parse(r));
                 if let Some(h) = header.filter(BatchHeader::is_transactional) {
                     batches.push(((h.producer_id, h.producer_epoch), (topic.id, p.index)));
@@ -258,8 +261,7 @@ impl Broker {
                             return Err(ResponseError::InvalidRequiredAcks);
                         }
                         let topic = topic.as_ref().map_err(|e| *e)?;
-                        let partition =
-                            topic.partition(p.index).ok_or(ResponseError::UnknownTopicOrPartition)?;
+                        let partition = topic.partition(p.index)?;
                         let records = p.records.clone().unwrap_or_default();
                         let header = validate(&records, topic.settings.max_message_bytes as usize, now)?;
                         if topic.settings.compact {
@@ -306,7 +308,7 @@ impl Broker {
             if min_bytes > 0 {
                 for (t, topic) in request.topics.iter().zip(&topics) {
                     let Ok(topic) = topic else { continue };
-                    for partition in t.partitions.iter().filter_map(|p| topic.partition(p.partition)) {
+                    for partition in t.partitions.iter().filter_map(|p| topic.partition(p.partition).ok()) {
                         partition.notify_on_append(&waiter);
                     }
                 }
@@ -331,8 +333,7 @@ impl Broker {
             let partitions = t.partitions.iter().map(|p| {
                 let found = (|| {
                     let topic = topic.as_ref().map_err(|e| *e)?;
-                    let partition =
-                        topic.partition(p.partition_index).ok_or(ResponseError::UnknownTopicOrPartition)?;
+                    let partition = topic.partition(p.partition_index)?;
                     check_epoch(p.current_leader_epoch)?;
                     // Taken first: what is found later may be beyond it, but not hidden.
                     let end = if committed {
@@ -393,15 +394,18 @@ impl Broker {
                 })
                 .collect(),
         };
+        let brokers = self.brokers().into_iter().map(|(id, address)| {
+            MetadataResponseBroker::default()
+                .with_node_id(BrokerId(id))
+                .with_host(string(address.host))
+                .with_port(address.port.into())
+        });
+        // Any node will do as the controller, since they pass requests on.
+        let controller = self.catalog.proposals().and_then(|p| p.leader()).unwrap_or(self.node_id);
         MetadataResponse::default()
-            .with_brokers(vec![
-                MetadataResponseBroker::default()
-                    .with_node_id(BrokerId(self.node_id))
-                    .with_host(string(&self.advertised_host))
-                    .with_port(self.advertised_port.into()),
-            ])
-            .with_cluster_id(Some(string(&self.catalog.cluster_id)))
-            .with_controller_id(BrokerId(self.node_id))
+            .with_brokers(brokers.collect())
+            .with_cluster_id(Some(string(self.catalog.cluster_id())))
+            .with_controller_id(BrokerId(controller))
             .with_topics(topics)
     }
 
@@ -413,7 +417,7 @@ impl Broker {
         if !(allowed && self.auto_create_topics) {
             return Err(ResponseError::UnknownTopicOrPartition);
         }
-        match self.catalog.create(name, self.catalog.defaults.partitions, Overrides::new(), false) {
+        match self.catalog.create(name, self.catalog.defaults.partitions, vec![], Overrides::new(), false) {
             // Another connection may have created it just now.
             Ok(_) | Err(ApiError(ResponseError::TopicAlreadyExists, _)) => {
                 self.catalog.by_name(name).ok_or(ResponseError::UnknownTopicOrPartition)
@@ -423,15 +427,15 @@ impl Broker {
     }
 
     fn describe(&self, topic: &Topic) -> MetadataResponseTopic {
-        let me = BrokerId(self.node_id);
-        let partitions = (0..topic.partitions.len() as i32)
+        let partitions = (0..topic.len())
             .map(|i| {
+                let leader = BrokerId(topic.leader(i).unwrap_or(self.node_id));
                 MetadataResponsePartition::default()
                     .with_partition_index(i)
-                    .with_leader_id(me)
+                    .with_leader_id(leader)
                     .with_leader_epoch(LEADER_EPOCH)
-                    .with_replica_nodes(vec![me])
-                    .with_isr_nodes(vec![me])
+                    .with_replica_nodes(vec![leader])
+                    .with_isr_nodes(vec![leader])
             })
             .collect();
         MetadataResponseTopic::default()
@@ -473,23 +477,23 @@ impl Broker {
         dry_run: bool,
     ) -> Result<(Uuid, i32, Overrides, TopicSettings), ApiError> {
         let mut partitions = t.num_partitions;
+        let mut nodes = Vec::new();
         if !t.assignments.is_empty() {
-            let mut indexes: Vec<_> = t.assignments.iter().map(|a| a.partition_index).collect();
-            indexes.sort_unstable();
-            partitions = indexes.len() as i32;
-            if !indexes.into_iter().eq(0..partitions)
-                || t.assignments.iter().any(|a| a.broker_ids != [BrokerId(self.node_id)])
-            {
+            let mut assignments: Vec<_> = t.assignments.iter().collect();
+            assignments.sort_unstable_by_key(|a| a.partition_index);
+            partitions = assignments.len() as i32;
+            if !assignments.iter().map(|a| a.partition_index).eq(0..partitions) {
                 return Err(ApiError(
                     ResponseError::InvalidReplicaAssignment,
-                    format!("Every partition must be assigned to broker {} only.", self.node_id),
+                    "Partitions must be numbered from 0 without gaps.".into(),
                 ));
             }
+            nodes = self.assignment(assignments.iter().map(|a| a.broker_ids.as_slice()))?;
         } else if t.replication_factor != 1 && t.replication_factor != -1 {
             return Err(ApiError(
                 ResponseError::InvalidReplicationFactor,
                 format!(
-                    "Unable to replicate the partition {} time(s): there is 1 broker.",
+                    "Unable to replicate the partition {} time(s): partitions have one replica only.",
                     t.replication_factor
                 ),
             ));
@@ -502,8 +506,36 @@ impl Broker {
             overrides.insert(c.name.to_string(), required(&c.name, c.value.as_ref())?);
         }
         let settings = self.catalog.defaults.settings.with(&overrides)?;
-        let id = self.catalog.create(&t.name, partitions, overrides.clone(), dry_run)?;
+        let id = self.catalog.create(&t.name, partitions, nodes, overrides.clone(), dry_run)?;
         Ok((id, partitions, overrides, settings))
+    }
+
+    /// Where clients reach the brokers.
+    pub(crate) fn brokers(&self) -> BTreeMap<NodeId, Address> {
+        let mut brokers = self.catalog.brokers();
+        if brokers.is_empty() {
+            let address = Address { host: self.advertised_host.clone(), port: self.advertised_port };
+            brokers.insert(self.node_id, address);
+        }
+        brokers
+    }
+
+    /// The nodes asked for, each partition having exactly one.
+    fn assignment<'a>(&self, replicas: impl Iterator<Item = &'a [BrokerId]>) -> ApiResult<Vec<NodeId>> {
+        let nodes: Option<Vec<_>> =
+            replicas.map(|r| if let [node] = r { Some(node.0) } else { None }).collect();
+        match nodes {
+            Some(nodes) if self.catalog.is_member() => Ok(nodes),
+            Some(nodes) if nodes.iter().all(|n| *n == self.node_id) => Ok(Vec::new()),
+            Some(_) => Err(ApiError(
+                ResponseError::InvalidReplicaAssignment,
+                format!("Every partition must be assigned to broker {} only.", self.node_id),
+            )),
+            None => Err(ApiError(
+                ResponseError::InvalidReplicaAssignment,
+                "Every partition must be assigned to one broker, as there is no replication yet.".into(),
+            )),
+        }
     }
 
     fn delete_topics(&self, request: DeleteTopicsRequest, version: i16) -> DeleteTopicsResponse {
@@ -532,7 +564,10 @@ impl Broker {
 
     fn create_partitions(&self, request: CreatePartitionsRequest) -> CreatePartitionsResponse {
         let results = request.topics.into_iter().map(|t| {
-            let result = self.catalog.grow(&t.name, t.count, request.validate_only);
+            let replicas = t.assignments.iter().flatten().map(|a| a.broker_ids.as_slice());
+            let result = self
+                .assignment(replicas)
+                .and_then(|nodes| self.catalog.grow(&t.name, t.count, nodes, request.validate_only));
             let response = CreatePartitionsTopicResult::default().with_name(t.name);
             match result {
                 Ok(()) => response,
@@ -689,8 +724,7 @@ fn fetch_once(
             let partitions = t.partitions.iter().map(|p| {
                 let result = (|| {
                     let topic = topic.as_ref().map_err(|e| *e)?;
-                    let partition =
-                        topic.partition(p.partition).ok_or(ResponseError::UnknownTopicOrPartition)?;
+                    let partition = topic.partition(p.partition)?;
                     check_epoch(p.current_leader_epoch)?;
                     let room = (p.partition_max_bytes.max(0) as usize).min(limit.saturating_sub(total));
                     // One batch always gets through, or a consumer whose limits

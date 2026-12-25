@@ -336,7 +336,7 @@ impl Broker {
         for &(topic, index) in &t.partitions {
             // Topics may have been deleted in the meantime.
             let Some(topic) = self.catalog.by_id(topic) else { continue };
-            let Some(partition) = topic.partition(index) else { continue };
+            let Ok(partition) = topic.partition(index) else { continue };
             if again && !partition.log().has_open_transaction(t.producer_id) {
                 continue;
             }
@@ -379,10 +379,10 @@ impl Broker {
         // A power cut can take the end of the journal but leave the records. Nobody
         // else would ever end such a transaction.
         for topic in self.catalog.all() {
-            for (index, partition) in topic.partitions.iter().enumerate() {
+            for (index, partition) in topic.local() {
                 let producers = partition.log().producers();
                 for p in producers.iter().filter(|p| p.open_from.is_some()) {
-                    if open.contains(&(p.id, (topic.id, index as i32))) {
+                    if open.contains(&(p.id, (topic.id, index))) {
                         continue;
                     }
                     warn!("{}-{index}: aborting a transaction of unknown producer {}", topic.name, p.id);
@@ -445,7 +445,13 @@ impl Broker {
 impl Broker {
     pub(crate) fn init_producer_id(&self, r: InitProducerIdRequest, version: i16) -> InitProducerIdResponse {
         let result = match &r.transactional_id {
-            None => self.catalog.new_producer_id().map(|id| (id, 0)).map_err(|e| e.0),
+            None => self.catalog.new_producer_id().map(|id| (id, 0)).map_err(|e| match e.0 {
+                // The answer with which clients try again.
+                ResponseError::RequestTimedOut => ResponseError::CoordinatorLoadInProgress,
+                e => e,
+            }),
+            // It would need a coordinator that reaches partitions on other nodes.
+            Some(_) if self.catalog.is_member() => Err(ResponseError::UnsupportedVersion),
             Some(id) => {
                 let expected = (r.producer_id.0 >= 0).then_some((r.producer_id.0, r.producer_epoch));
                 self.init_transactions(id, r.transaction_timeout_ms, expected)
@@ -570,7 +576,7 @@ impl Broker {
     ) -> Vec<AddPartitionsToTxnTopicResult> {
         let find = |name: &TopicName, index| {
             let topic = self.catalog.by_name(name)?;
-            topic.partition(index).map(|_| (topic.id, index))
+            topic.has(index).then_some((topic.id, index))
         };
         let partitions = topics.iter().flat_map(|t| t.partitions.iter().map(|p| find(&t.name, *p)));
         let known: Option<BTreeSet<Key>> = partitions.collect();
@@ -811,8 +817,10 @@ impl Broker {
             let topic = self.catalog.by_name(&t.name);
             let partitions = t.partition_indexes.iter().map(|&index| {
                 let response = PartitionResponse::default().with_partition_index(index);
-                let Some(partition) = topic.as_ref().and_then(|t| t.partition(index)) else {
-                    return response.with_error_code(ResponseError::UnknownTopicOrPartition.code());
+                let partition = topic.as_ref().ok_or(ResponseError::UnknownTopicOrPartition);
+                let partition = match partition.and_then(|t| t.partition(index)) {
+                    Ok(partition) => partition,
+                    Err(e) => return response.with_error_code(e.code()),
                 };
                 let producers = partition.log().producers().into_iter().map(|p| {
                     ProducerState::default()
@@ -865,7 +873,7 @@ mod tests {
         let broker = Broker {
             groups: Groups::open(dir, settings, &catalog).unwrap(),
             transactions: Transactions::open(dir).unwrap(),
-            catalog,
+            catalog: Arc::new(catalog),
             node_id: 1,
             advertised_host: "localhost".into(),
             advertised_port: 1,
@@ -875,7 +883,7 @@ mod tests {
             transaction_check_interval: Duration::MAX,
         };
         if broker.catalog.by_name("t").is_none() {
-            broker.catalog.create("t", 2, Overrides::default(), false).unwrap();
+            broker.catalog.create("t", 2, vec![], Overrides::default(), false).unwrap();
         }
         broker.resume_transactions();
         broker
@@ -1194,7 +1202,7 @@ mod tests {
         b.offset(p, 7).unwrap();
         let topic = b.catalog.by_name("t").unwrap();
         b.catalog.delete(&topic).unwrap();
-        b.catalog.create("t", 2, Overrides::default(), false).unwrap();
+        b.catalog.create("t", 2, vec![], Overrides::default(), false).unwrap();
         assert_ne!(b.catalog.by_name("t").unwrap().id, topic.id);
         assert!(b.finish(p, true, NEW).is_ok());
         assert_eq!((b.ends(0), b.group_offset()), ((0, 0), Ok(-1)));

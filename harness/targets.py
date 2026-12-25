@@ -15,6 +15,8 @@ KCAT_IMAGE = "edenhill/kcat:1.7.1"
 
 
 class Target:
+    # Start of the names of cases that make no sense here.
+    not_applicable = ()
     name = ""
     port = 0
 
@@ -40,7 +42,7 @@ class Target:
             s.settimeout(0.2)
             return s.connect_ex(("127.0.0.1", self.port)) == 0
 
-    def start(self, fresh=True):
+    def launch(self, fresh=True):
         # Without this check a leftover broker would silently be tested instead.
         if self._port_open():
             raise RuntimeError(f"port {self.port} is already in use")
@@ -49,18 +51,24 @@ class Target:
             self.dir.mkdir(parents=True)
             self.prepare()
         with open(self.dir / "broker.log", "ab") as log:
-            began = time.monotonic()
+            self.began = time.monotonic()
             self.proc = subprocess.Popen(
                 self.command(), stdout=log, stderr=log, env=self.env()
             )
+
+    def wait(self):
         while not self._port_open():
             if self.proc.poll() is not None:
                 raise RuntimeError(f"{self.name} exited; see {self.dir}/broker.log")
-            if time.monotonic() - began > 120:
+            if time.monotonic() - self.began > 120:
                 self.kill()
                 raise RuntimeError(f"{self.name} did not start within 120s")
             time.sleep(0.01)
-        return time.monotonic() - began
+        return time.monotonic() - self.began
+
+    def start(self, fresh=True):
+        self.launch(fresh)
+        return self.wait()
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -146,7 +154,51 @@ class Rusty(Target):
         ]
 
 
+class RustyNode(Rusty):
+    def __init__(self, node):
+        self.name = f"rusty-cluster/{node}"
+        self.port = 19290 + node
+        self.node = node
+        super().__init__()
+
+    def command(self):
+        nodes = ",".join(f"{n}=127.0.0.1:{19390 + n}" for n in (1, 2, 3))
+        return super().command() + ["--node-id", str(self.node), "--cluster", nodes]
+
+
+class RustyCluster:
+    """Three nodes. There is no replication yet, so killing means killing all."""
+
+    name = "rusty-cluster"
+    # Transactions are refused in a cluster until their state is replicated.
+    not_applicable = ("txn_", "zz_transaction_")
+
+    def __init__(self):
+        self.nodes = [RustyNode(n) for n in (1, 2, 3)]
+        self.bootstrap = ",".join(n.bootstrap for n in self.nodes)
+
+    def start(self, fresh=True):
+        # A node only serves clients once it has found a majority of the others.
+        try:
+            for node in self.nodes:
+                node.launch(fresh)
+            return max([node.wait() for node in self.nodes])
+        except BaseException:
+            self.kill()
+            raise
+
+    def stop(self):
+        for node in self.nodes:
+            node.stop()
+
+    def kill(self):
+        for node in self.nodes:
+            node.kill()
+
+
 TARGETS = {t.name: t for t in (Kafka, Rusty)}
+# Only on request, as it has no counterpart to be compared with yet.
+EXTRA_TARGETS = {RustyCluster.name: RustyCluster}
 
 
 def java_command(tool, args, quick_start=True):
