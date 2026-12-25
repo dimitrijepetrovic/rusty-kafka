@@ -1,0 +1,31 @@
+[package]
+name = "rusty-kafka"
+version = "0.1.0"
+edition = "2024"
+description = "A message broker written in Rust that speaks the Apache Kafka wire protocol"
+authors = ["Dimitrije Petrovic"]
+license = "MIT OR Apache-2.0"
+keywords = ["kafka", "broker", "streaming", "log"]
+publish = false
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+crc32c = "0.6"
+kafka-protocol = { version = "0.19.0", features = ["messages_enums"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+siphasher = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+strip = true

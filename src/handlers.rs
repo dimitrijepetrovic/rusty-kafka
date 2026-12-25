@@ -1,0 +1,662 @@
+//! One function per supported API: decoded request in, response out.
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use kafka_protocol::ResponseError;
+use kafka_protocol::messages::api_versions_response::ApiVersion;
+use kafka_protocol::messages::create_partitions_response::CreatePartitionsTopicResult;
+use kafka_protocol::messages::create_topics_request::CreatableTopic;
+use kafka_protocol::messages::create_topics_response::{CreatableTopicConfigs, CreatableTopicResult};
+use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
+use kafka_protocol::messages::describe_configs_response::{
+    DescribeConfigsResourceResult, DescribeConfigsResult,
+};
+use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
+use kafka_protocol::messages::incremental_alter_configs_request::AlterableConfig;
+use kafka_protocol::messages::incremental_alter_configs_response::AlterConfigsResourceResponse;
+use kafka_protocol::messages::list_offsets_response::{
+    ListOffsetsPartitionResponse, ListOffsetsTopicResponse,
+};
+use kafka_protocol::messages::metadata_response::{
+    MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
+};
+use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
+use kafka_protocol::messages::*;
+use kafka_protocol::protocol::StrBytes;
+use tokio::sync::Notify;
+use tokio::task::block_in_place;
+use tokio::time::{Instant, timeout_at};
+use uuid::Uuid;
+
+use crate::batch::{validate, validate_keys};
+use crate::catalog::{ApiError, Catalog, Topic, check_name};
+use crate::config::{CLEANUP_POLICY, Kind, Overrides, SETTINGS, TopicSettings, list};
+use crate::group::Client;
+use crate::groups::Groups;
+use crate::log::LEADER_EPOCH;
+
+/// What clients may send. Anything else is refused at the connection.
+pub const APIS: &[(ApiKey, i16, i16)] = &[
+    (ApiKey::Produce, 3, 13),
+    (ApiKey::Fetch, 4, 17),
+    (ApiKey::ListOffsets, 1, 10),
+    (ApiKey::Metadata, 0, 13),
+    (ApiKey::OffsetCommit, 2, 10),
+    (ApiKey::OffsetFetch, 1, 10),
+    (ApiKey::FindCoordinator, 0, 6),
+    (ApiKey::JoinGroup, 0, 9),
+    (ApiKey::Heartbeat, 0, 4),
+    (ApiKey::LeaveGroup, 0, 5),
+    (ApiKey::SyncGroup, 0, 5),
+    (ApiKey::DescribeGroups, 0, 6),
+    (ApiKey::ListGroups, 0, 5),
+    (ApiKey::ApiVersions, 0, 4),
+    (ApiKey::CreateTopics, 2, 7),
+    (ApiKey::DeleteTopics, 1, 6),
+    (ApiKey::InitProducerId, 0, 5),
+    (ApiKey::DescribeConfigs, 1, 4),
+    (ApiKey::CreatePartitions, 0, 3),
+    (ApiKey::DeleteGroups, 0, 3),
+    (ApiKey::IncrementalAlterConfigs, 0, 1),
+    (ApiKey::OffsetDelete, 0, 0),
+];
+
+/// Upper bound on one fetch response, whatever the client asks for
+/// (Kafka's `fetch.max.bytes`).
+const FETCH_MAX_BYTES: usize = 55 * 1024 * 1024;
+/// Resource type of topics in the APIs about settings.
+const TOPIC_RESOURCE: i8 = 2;
+
+pub struct Broker {
+    pub catalog: Catalog,
+    pub groups: Groups,
+    pub node_id: i32,
+    pub advertised_host: String,
+    pub advertised_port: u16,
+    pub auto_create_topics: bool,
+    pub retention_check_interval: Duration,
+    pub compaction_check_interval: Duration,
+}
+
+pub(crate) fn code<T>(result: &Result<T, ResponseError>) -> i16 {
+    result.as_ref().err().map_or(0, ResponseError::code)
+}
+
+pub(crate) fn string(s: impl Into<String>) -> StrBytes {
+    StrBytes::from_string(s.into())
+}
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+pub fn api_versions(error_code: i16) -> ApiVersionsResponse {
+    ApiVersionsResponse::default().with_error_code(error_code).with_api_keys(
+        APIS.iter()
+            .map(|&(key, min, max)| {
+                ApiVersion::default().with_api_key(key as i16).with_min_version(min).with_max_version(max)
+            })
+            .collect(),
+    )
+}
+
+impl Broker {
+    /// `None` means the client expects no response. Errors close the connection.
+    pub async fn handle(
+        &self,
+        request: RequestKind,
+        version: i16,
+        client: &Client,
+    ) -> anyhow::Result<Option<ResponseKind>> {
+        Ok(Some(match request {
+            RequestKind::ApiVersions(_) => ResponseKind::ApiVersions(api_versions(0)),
+            RequestKind::Produce(r) => {
+                let acks = r.acks;
+                let response = block_in_place(|| self.produce(r));
+                if acks == 0 {
+                    let failed = response.responses.iter().flat_map(|t| &t.partition_responses);
+                    // Closing is the only way to tell this client about a failure.
+                    anyhow::ensure!(
+                        failed.into_iter().all(|p| p.error_code == 0),
+                        "produce with acks=0 failed"
+                    );
+                    return Ok(None);
+                }
+                ResponseKind::Produce(response)
+            }
+            RequestKind::Fetch(r) => ResponseKind::Fetch(self.fetch(r, version).await),
+            RequestKind::ListOffsets(r) => {
+                ResponseKind::ListOffsets(block_in_place(|| self.list_offsets(r, version)))
+            }
+            RequestKind::Metadata(r) => ResponseKind::Metadata(block_in_place(|| self.metadata(r, version))),
+            RequestKind::CreateTopics(r) => {
+                ResponseKind::CreateTopics(block_in_place(|| self.create_topics(r)))
+            }
+            RequestKind::DeleteTopics(r) => {
+                ResponseKind::DeleteTopics(block_in_place(|| self.delete_topics(r, version)))
+            }
+            RequestKind::CreatePartitions(r) => {
+                ResponseKind::CreatePartitions(block_in_place(|| self.create_partitions(r)))
+            }
+            RequestKind::InitProducerId(r) => {
+                ResponseKind::InitProducerId(block_in_place(|| self.init_producer_id(r)))
+            }
+            RequestKind::DescribeConfigs(r) => ResponseKind::DescribeConfigs(self.describe_configs(r)),
+            RequestKind::IncrementalAlterConfigs(r) => {
+                ResponseKind::IncrementalAlterConfigs(block_in_place(|| self.alter_configs(r)))
+            }
+            RequestKind::FindCoordinator(r) => {
+                ResponseKind::FindCoordinator(self.find_coordinator(r, version))
+            }
+            RequestKind::JoinGroup(r) => ResponseKind::JoinGroup(self.join_group(r, version, client).await),
+            RequestKind::SyncGroup(r) => ResponseKind::SyncGroup(self.sync_group(r).await),
+            RequestKind::Heartbeat(r) => ResponseKind::Heartbeat(self.heartbeat(r)),
+            RequestKind::LeaveGroup(r) => ResponseKind::LeaveGroup(self.leave_group(r, version)),
+            RequestKind::OffsetCommit(r) => {
+                ResponseKind::OffsetCommit(block_in_place(|| self.offset_commit(r, version)))
+            }
+            RequestKind::OffsetFetch(r) => ResponseKind::OffsetFetch(self.offset_fetch(r, version)),
+            RequestKind::ListGroups(r) => ResponseKind::ListGroups(self.list_groups(r)),
+            RequestKind::DescribeGroups(r) => ResponseKind::DescribeGroups(self.describe_groups(r, version)),
+            RequestKind::DeleteGroups(r) => {
+                ResponseKind::DeleteGroups(block_in_place(|| self.delete_groups(r)))
+            }
+            RequestKind::OffsetDelete(r) => {
+                ResponseKind::OffsetDelete(block_in_place(|| self.offset_delete(r)))
+            }
+            _ => anyhow::bail!("API is advertised but has no handler"),
+        }))
+    }
+
+    /// Finds a topic by id in the versions that send ids, otherwise by name.
+    pub(crate) fn lookup(&self, by_id: bool, name: &str, id: Uuid) -> Result<Arc<Topic>, ResponseError> {
+        if by_id {
+            self.catalog.by_id(id).ok_or(ResponseError::UnknownTopicId)
+        } else {
+            self.catalog.by_name(name).ok_or(ResponseError::UnknownTopicOrPartition)
+        }
+    }
+
+    fn produce(&self, request: ProduceRequest) -> ProduceResponse {
+        let now = now_ms();
+        let acks_valid = (-1..=1).contains(&request.acks);
+        let responses = request
+            .topic_data
+            .into_iter()
+            .map(|t| {
+                // Version 13 replaced names with ids; the unused one stays at its default.
+                let topic = self.lookup(t.name.is_empty(), &t.name, t.topic_id);
+                let partitions = t.partition_data.iter().map(|p| {
+                    let result = (|| {
+                        if !acks_valid {
+                            return Err(ResponseError::InvalidRequiredAcks);
+                        }
+                        let topic = topic.as_ref().map_err(|e| *e)?;
+                        let partition =
+                            topic.partition(p.index).ok_or(ResponseError::UnknownTopicOrPartition)?;
+                        let records = p.records.clone().unwrap_or_default();
+                        let header = validate(&records, topic.settings.max_message_bytes as usize, now)?;
+                        if topic.settings.compact {
+                            validate_keys(&header, &records)?;
+                        }
+                        partition.append(&records, &header)
+                    })();
+                    PartitionProduceResponse::default()
+                        .with_index(p.index)
+                        .with_error_code(code(&result))
+                        .with_base_offset(result.unwrap_or(-1))
+                });
+                let partitions = partitions.collect();
+                TopicProduceResponse::default()
+                    .with_name(t.name)
+                    .with_topic_id(t.topic_id)
+                    .with_partition_responses(partitions)
+            })
+            .collect();
+        ProduceResponse::default().with_responses(responses)
+    }
+
+    /// Answers once `min_bytes` are available, something failed, or time is up.
+    ///
+    /// Always replies with session id 0, which tells the client that incremental
+    /// fetch sessions are not in use and every request must be complete.
+    async fn fetch(&self, request: FetchRequest, version: i16) -> FetchResponse {
+        if request.session_id != 0 {
+            return FetchResponse::default().with_error_code(ResponseError::FetchSessionIdNotFound.code());
+        }
+        let deadline = Instant::now() + Duration::from_millis(request.max_wait_ms.max(0) as u64);
+        let min_bytes = request.min_bytes.max(0) as usize;
+        let topics: Vec<_> =
+            request.topics.iter().map(|t| self.lookup(version >= 13, &t.topic, t.topic_id)).collect();
+        loop {
+            let waiter = Arc::new(Notify::new());
+            // Registered before reading, so an append in between is not missed.
+            if min_bytes > 0 {
+                for (t, topic) in request.topics.iter().zip(&topics) {
+                    let Ok(topic) = topic else { continue };
+                    for partition in t.partitions.iter().filter_map(|p| topic.partition(p.partition)) {
+                        partition.notify_on_append(&waiter);
+                    }
+                }
+            }
+            let (response, bytes, failed) = block_in_place(|| fetch_once(&request, &topics));
+            if bytes >= min_bytes || failed || timeout_at(deadline, waiter.notified()).await.is_err() {
+                return response;
+            }
+        }
+    }
+
+    fn list_offsets(&self, request: ListOffsetsRequest, version: i16) -> ListOffsetsResponse {
+        const LATEST: i64 = -1;
+        const EARLIEST: i64 = -2;
+        const MAX_TIMESTAMP: i64 = -3;
+        const EARLIEST_LOCAL: i64 = -4;
+        const LATEST_TIERED: i64 = -5;
+
+        let topics = request.topics.into_iter().map(|t| {
+            let topic = self.lookup(false, &t.name, Uuid::nil());
+            let partitions = t.partitions.iter().map(|p| {
+                let found = (|| {
+                    let topic = topic.as_ref().map_err(|e| *e)?;
+                    let partition =
+                        topic.partition(p.partition_index).ok_or(ResponseError::UnknownTopicOrPartition)?;
+                    check_epoch(p.current_leader_epoch)?;
+                    match p.timestamp {
+                        LATEST => Ok(Some((partition.log().end_offset(), -1))),
+                        // Without tiered storage, all data is local.
+                        EARLIEST | EARLIEST_LOCAL => Ok(Some((partition.log().start_offset(), -1))),
+                        LATEST_TIERED => Ok(None),
+                        MAX_TIMESTAMP => partition.offset_of_max_time(),
+                        t if t >= 0 => partition.offset_for_time(t),
+                        _ => Err(ResponseError::UnsupportedVersion),
+                    }
+                })();
+                let mut response = ListOffsetsPartitionResponse::default()
+                    .with_partition_index(p.partition_index)
+                    .with_error_code(code(&found));
+                if let Ok(Some((offset, timestamp))) = found {
+                    response.offset = offset;
+                    response.timestamp = timestamp;
+                    if version >= 4 {
+                        response.leader_epoch = LEADER_EPOCH;
+                    }
+                }
+                response
+            });
+            let partitions = partitions.collect();
+            ListOffsetsTopicResponse::default().with_name(t.name).with_partitions(partitions)
+        });
+        ListOffsetsResponse::default().with_topics(topics.collect())
+    }
+
+    fn metadata(&self, request: MetadataRequest, version: i16) -> MetadataResponse {
+        let topics = match request.topics {
+            // Version 0 has no null, so an empty list means all topics.
+            None => self.catalog.all().iter().map(|t| self.describe(t)).collect(),
+            Some(t) if version == 0 && t.is_empty() => {
+                self.catalog.all().iter().map(|t| self.describe(t)).collect()
+            }
+            Some(topics) => topics
+                .into_iter()
+                .map(|t| {
+                    let found = match &t.name {
+                        Some(name) => self.find_or_create(name, request.allow_auto_topic_creation),
+                        None => self.lookup(true, "", t.topic_id),
+                    };
+                    match found {
+                        Ok(topic) => self.describe(&topic),
+                        Err(e) => MetadataResponseTopic::default()
+                            .with_error_code(e.code())
+                            .with_name(t.name)
+                            .with_topic_id(t.topic_id),
+                    }
+                })
+                .collect(),
+        };
+        MetadataResponse::default()
+            .with_brokers(vec![
+                MetadataResponseBroker::default()
+                    .with_node_id(BrokerId(self.node_id))
+                    .with_host(string(&self.advertised_host))
+                    .with_port(self.advertised_port.into()),
+            ])
+            .with_cluster_id(Some(string(&self.catalog.cluster_id)))
+            .with_controller_id(BrokerId(self.node_id))
+            .with_topics(topics)
+    }
+
+    fn find_or_create(&self, name: &str, allowed: bool) -> Result<Arc<Topic>, ResponseError> {
+        if let Some(topic) = self.catalog.by_name(name) {
+            return Ok(topic);
+        }
+        check_name(name).map_err(|e| e.0)?;
+        if !(allowed && self.auto_create_topics) {
+            return Err(ResponseError::UnknownTopicOrPartition);
+        }
+        match self.catalog.create(name, self.catalog.defaults.partitions, Overrides::new(), false) {
+            // Another connection may have created it just now.
+            Ok(_) | Err(ApiError(ResponseError::TopicAlreadyExists, _)) => {
+                self.catalog.by_name(name).ok_or(ResponseError::UnknownTopicOrPartition)
+            }
+            Err(e) => Err(e.0),
+        }
+    }
+
+    fn describe(&self, topic: &Topic) -> MetadataResponseTopic {
+        let me = BrokerId(self.node_id);
+        let partitions = (0..topic.partitions.len() as i32)
+            .map(|i| {
+                MetadataResponsePartition::default()
+                    .with_partition_index(i)
+                    .with_leader_id(me)
+                    .with_leader_epoch(LEADER_EPOCH)
+                    .with_replica_nodes(vec![me])
+                    .with_isr_nodes(vec![me])
+            })
+            .collect();
+        MetadataResponseTopic::default()
+            .with_name(Some(TopicName(string(&topic.name))))
+            .with_topic_id(topic.id)
+            .with_partitions(partitions)
+    }
+
+    fn create_topics(&self, request: CreateTopicsRequest) -> CreateTopicsResponse {
+        let topics = request.topics.into_iter().map(|t| {
+            let result = self.create_topic(&t, request.validate_only);
+            let response = CreatableTopicResult::default().with_name(t.name);
+            match result {
+                Ok((id, partitions, overrides, settings)) => response
+                    .with_topic_id(id)
+                    .with_num_partitions(partitions)
+                    .with_replication_factor(1)
+                    .with_configs(Some(
+                        config_entries(&overrides, &settings)
+                            .map(|(name, _, value, source)| {
+                                CreatableTopicConfigs::default()
+                                    .with_name(StrBytes::from_static_str(name))
+                                    .with_value(Some(string(value)))
+                                    .with_config_source(source)
+                            })
+                            .collect(),
+                    )),
+                Err(ApiError(e, message)) => {
+                    response.with_error_code(e.code()).with_error_message(Some(string(message)))
+                }
+            }
+        });
+        CreateTopicsResponse::default().with_topics(topics.collect())
+    }
+
+    fn create_topic(
+        &self,
+        t: &CreatableTopic,
+        dry_run: bool,
+    ) -> Result<(Uuid, i32, Overrides, TopicSettings), ApiError> {
+        let mut partitions = t.num_partitions;
+        if !t.assignments.is_empty() {
+            let mut indexes: Vec<_> = t.assignments.iter().map(|a| a.partition_index).collect();
+            indexes.sort_unstable();
+            partitions = indexes.len() as i32;
+            if !indexes.into_iter().eq(0..partitions)
+                || t.assignments.iter().any(|a| a.broker_ids != [BrokerId(self.node_id)])
+            {
+                return Err(ApiError(
+                    ResponseError::InvalidReplicaAssignment,
+                    format!("Every partition must be assigned to broker {} only.", self.node_id),
+                ));
+            }
+        } else if t.replication_factor != 1 && t.replication_factor != -1 {
+            return Err(ApiError(
+                ResponseError::InvalidReplicationFactor,
+                format!(
+                    "Unable to replicate the partition {} time(s): there is 1 broker.",
+                    t.replication_factor
+                ),
+            ));
+        }
+        if partitions == -1 {
+            partitions = self.catalog.defaults.partitions;
+        }
+        let mut overrides = Overrides::new();
+        for c in &t.configs {
+            overrides.insert(c.name.to_string(), required(&c.name, c.value.as_ref())?);
+        }
+        let settings = self.catalog.defaults.settings.with(&overrides)?;
+        let id = self.catalog.create(&t.name, partitions, overrides.clone(), dry_run)?;
+        Ok((id, partitions, overrides, settings))
+    }
+
+    fn delete_topics(&self, request: DeleteTopicsRequest, version: i16) -> DeleteTopicsResponse {
+        // Before version 6 there was only a list of names.
+        let mut wanted: Vec<_> = request.topics.into_iter().map(|t| (t.name, t.topic_id)).collect();
+        wanted.extend(request.topic_names.into_iter().map(|n| (Some(n), Uuid::nil())));
+        let responses = wanted.into_iter().map(|(name, id)| {
+            let result = self
+                .lookup(name.is_none(), name.as_deref().map_or("", |n| n.as_str()), id)
+                .map_err(|e| ApiError(e, e.to_string()))
+                .and_then(|topic| self.catalog.delete(&topic).map(|()| topic))
+                .inspect(|topic| self.groups.forget_topic(topic.id));
+            match result {
+                Ok(topic) => DeletableTopicResult::default()
+                    .with_name(Some(TopicName(string(&topic.name))))
+                    .with_topic_id(if version >= 6 { topic.id } else { Uuid::nil() }),
+                Err(ApiError(e, message)) => DeletableTopicResult::default()
+                    .with_name(name)
+                    .with_topic_id(id)
+                    .with_error_code(e.code())
+                    .with_error_message((version >= 5).then(|| string(message))),
+            }
+        });
+        DeleteTopicsResponse::default().with_responses(responses.collect())
+    }
+
+    fn create_partitions(&self, request: CreatePartitionsRequest) -> CreatePartitionsResponse {
+        let results = request.topics.into_iter().map(|t| {
+            let result = self.catalog.grow(&t.name, t.count, request.validate_only);
+            let response = CreatePartitionsTopicResult::default().with_name(t.name);
+            match result {
+                Ok(()) => response,
+                Err(ApiError(e, message)) => {
+                    response.with_error_code(e.code()).with_error_message(Some(string(message)))
+                }
+            }
+        });
+        CreatePartitionsResponse::default().with_results(results.collect())
+    }
+
+    fn init_producer_id(&self, request: InitProducerIdRequest) -> InitProducerIdResponse {
+        let result = if request.transactional_id.is_some() {
+            Err(ResponseError::InvalidRequest) // Transactions are milestone 3.
+        } else {
+            self.catalog.new_producer_id().map_err(|e| e.0)
+        };
+        let response = InitProducerIdResponse::default().with_error_code(code(&result));
+        match result {
+            Ok(id) => response.with_producer_id(ProducerId(id)).with_producer_epoch(0),
+            Err(_) => response.with_producer_id(ProducerId(-1)).with_producer_epoch(-1),
+        }
+    }
+
+    fn alter_configs(&self, request: IncrementalAlterConfigsRequest) -> IncrementalAlterConfigsResponse {
+        let responses = request.resources.into_iter().map(|r| {
+            let result = if r.resource_type == TOPIC_RESOURCE {
+                self.catalog.alter(
+                    &r.resource_name,
+                    |overrides, now| change_settings(&r.configs, overrides, now),
+                    request.validate_only,
+                )
+            } else {
+                Err(ApiError(ResponseError::InvalidRequest, "Only topic settings can be changed.".into()))
+            };
+            let response = AlterConfigsResourceResponse::default()
+                .with_resource_type(r.resource_type)
+                .with_resource_name(r.resource_name);
+            match result {
+                Ok(()) => response,
+                Err(ApiError(e, message)) => {
+                    response.with_error_code(e.code()).with_error_message(Some(string(message)))
+                }
+            }
+        });
+        IncrementalAlterConfigsResponse::default().with_responses(responses.collect())
+    }
+
+    fn describe_configs(&self, request: DescribeConfigsRequest) -> DescribeConfigsResponse {
+        let results = request.resources.into_iter().map(|r| {
+            let result = DescribeConfigsResult::default()
+                .with_resource_type(r.resource_type)
+                .with_resource_name(r.resource_name.clone());
+            if r.resource_type != TOPIC_RESOURCE {
+                return result.with_error_code(ResponseError::InvalidRequest.code()).with_error_message(
+                    Some(StrBytes::from_static_str("Only topic settings can be described.")),
+                );
+            }
+            let Some(topic) = self.catalog.by_name(&r.resource_name) else {
+                return result.with_error_code(ResponseError::UnknownTopicOrPartition.code());
+            };
+            // Like Kafka, an empty list asks for everything, just as null does.
+            let keys = r.configuration_keys.as_deref().unwrap_or_default();
+            let wanted = |name: &str| keys.is_empty() || keys.iter().any(|k| k.as_str() == name);
+            let configs = config_entries(&topic.overrides, &topic.settings).filter(|(name, ..)| wanted(name));
+            result.with_configs(
+                configs
+                    .map(|(name, kind, value, source)| {
+                        DescribeConfigsResourceResult::default()
+                            .with_name(StrBytes::from_static_str(name))
+                            .with_value(Some(string(value)))
+                            .with_config_source(source)
+                            .with_config_type(kind as i8)
+                    })
+                    .collect(),
+            )
+        });
+        DescribeConfigsResponse::default().with_results(results.collect())
+    }
+}
+
+/// Name, type, value and source of every topic setting.
+fn config_entries(
+    overrides: &Overrides,
+    settings: &TopicSettings,
+) -> impl Iterator<Item = (&'static str, Kind, String, i8)> {
+    const TOPIC: i8 = 1;
+    const DEFAULT: i8 = 5;
+    SETTINGS.iter().map(|&(name, kind)| match overrides.get(name) {
+        Some(value) => (name, kind, value.clone(), TOPIC),
+        None => (name, kind, settings.get(name), DEFAULT),
+    })
+}
+
+fn required(name: &str, value: Option<&StrBytes>) -> Result<String, ApiError> {
+    value.map(|v| v.trim().to_owned()).ok_or_else(|| {
+        ApiError(ResponseError::InvalidConfig, format!("Null value not supported for topic configs: {name}"))
+    })
+}
+
+/// Applies the operations of one IncrementalAlterConfigs resource.
+fn change_settings(
+    changes: &[AlterableConfig],
+    overrides: &mut Overrides,
+    now: &TopicSettings,
+) -> Result<(), ApiError> {
+    const SET: i8 = 0;
+    const DELETE: i8 = 1;
+    const APPEND: i8 = 2;
+    const SUBTRACT: i8 = 3;
+    for (i, c) in changes.iter().enumerate() {
+        let name = c.name.as_str();
+        if changes[..i].iter().any(|earlier| earlier.name == c.name) {
+            return Err(ApiError(ResponseError::InvalidRequest, format!("{name} is given more than once")));
+        }
+        match c.config_operation {
+            SET => {
+                overrides.insert(name.to_owned(), required(name, c.value.as_ref())?);
+            }
+            DELETE => {
+                overrides.remove(name);
+            }
+            APPEND | SUBTRACT if name == CLEANUP_POLICY => {
+                let operand = required(name, c.value.as_ref())?;
+                let operand = list(&operand);
+                let current = overrides.get(name).cloned().unwrap_or_else(|| now.get(name));
+                let mut items = list(&current);
+                items.retain(|item| !operand.contains(item));
+                if c.config_operation == APPEND {
+                    items.extend(operand);
+                }
+                overrides.insert(name.to_owned(), items.join(","));
+            }
+            APPEND | SUBTRACT => {
+                return Err(ApiError(
+                    ResponseError::InvalidConfig,
+                    format!("Can't append to or subtract from {name}, as it is not a list."),
+                ));
+            }
+            other => {
+                return Err(ApiError(ResponseError::InvalidRequest, format!("Unknown operation {other}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Clients send the epoch they last saw, or -1.
+fn check_epoch(epoch: i32) -> Result<(), ResponseError> {
+    if epoch > LEADER_EPOCH { Err(ResponseError::UnknownLeaderEpoch) } else { Ok(()) }
+}
+
+/// Reads whatever is available now. Also returns its size and whether any partition failed.
+fn fetch_once(
+    request: &FetchRequest,
+    topics: &[Result<Arc<Topic>, ResponseError>],
+) -> (FetchResponse, usize, bool) {
+    let limit = (request.max_bytes.max(0) as usize).min(FETCH_MAX_BYTES);
+    let read_committed = request.isolation_level == 1;
+    let mut total = 0;
+    let mut failed = false;
+    let responses = request
+        .topics
+        .iter()
+        .zip(topics)
+        .map(|(t, topic)| {
+            let partitions = t.partitions.iter().map(|p| {
+                let result = (|| {
+                    let topic = topic.as_ref().map_err(|e| *e)?;
+                    let partition =
+                        topic.partition(p.partition).ok_or(ResponseError::UnknownTopicOrPartition)?;
+                    check_epoch(p.current_leader_epoch)?;
+                    let room = (p.partition_max_bytes.max(0) as usize).min(limit.saturating_sub(total));
+                    // One batch always gets through, or a consumer whose limits
+                    // are smaller than the next batch would be stuck forever.
+                    partition.fetch(p.fetch_offset, room, total == 0)
+                })();
+                let response = PartitionData::default()
+                    .with_partition_index(p.partition)
+                    .with_error_code(code(&result))
+                    .with_aborted_transactions(read_committed.then(Vec::new));
+                match result {
+                    Ok(f) => {
+                        total += f.records.len();
+                        response
+                            .with_high_watermark(f.end_offset)
+                            .with_last_stable_offset(f.end_offset)
+                            .with_log_start_offset(f.start_offset)
+                            .with_records(Some(f.records))
+                    }
+                    Err(_) => {
+                        failed = true;
+                        response.with_high_watermark(-1).with_records(Some(Bytes::new()))
+                    }
+                }
+            });
+            let partitions = partitions.collect();
+            FetchableTopicResponse::default()
+                .with_topic(t.topic.clone())
+                .with_topic_id(t.topic_id)
+                .with_partitions(partitions)
+        })
+        .collect();
+    (FetchResponse::default().with_responses(responses), total, failed)
+}
