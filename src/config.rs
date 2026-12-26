@@ -25,13 +25,14 @@ pub enum Kind {
 }
 
 /// Every supported setting, in the order they are listed to clients.
-pub const SETTINGS: [(&str, Kind); 10] = [
+pub const SETTINGS: [(&str, Kind); 11] = [
     (CLEANUP_POLICY, Kind::List),
     ("delete.retention.ms", Kind::Long),
     ("max.compaction.lag.ms", Kind::Long),
     ("max.message.bytes", Kind::Int),
     ("min.cleanable.dirty.ratio", Kind::Double),
     ("min.compaction.lag.ms", Kind::Long),
+    ("min.insync.replicas", Kind::Int),
     ("retention.bytes", Kind::Long),
     ("retention.ms", Kind::Long),
     ("segment.bytes", Kind::Int),
@@ -51,6 +52,7 @@ pub struct TopicSettings {
     pub max_message_bytes: i32,
     pub min_cleanable_dirty_ratio: f64,
     pub min_compaction_lag_ms: i64,
+    pub min_insync_replicas: i32,
     /// -1 for no limit.
     pub retention_bytes: i64,
     /// -1 for no limit.
@@ -70,6 +72,7 @@ impl Default for TopicSettings {
             max_message_bytes: 1_048_588,
             min_cleanable_dirty_ratio: 0.5,
             min_compaction_lag_ms: 0,
+            min_insync_replicas: 1,
             retention_bytes: -1,
             retention_ms: 7 * DAY_MS,
             segment_bytes: 1 << 30,
@@ -114,6 +117,7 @@ impl TopicSettings {
                 }
             }
             "min.compaction.lag.ms" => self.min_compaction_lag_ms = number(name, value, 0)?,
+            "min.insync.replicas" => self.min_insync_replicas = number(name, value, 1)?,
             "retention.bytes" => self.retention_bytes = number(name, value, -1)?,
             "retention.ms" => self.retention_ms = number(name, value, -1)?,
             "segment.bytes" => self.segment_bytes = number(name, value, 1 << 20)?,
@@ -136,6 +140,7 @@ impl TopicSettings {
             // Debug keeps the ".0" of whole numbers, as Java does.
             "min.cleanable.dirty.ratio" => format!("{:?}", self.min_cleanable_dirty_ratio),
             "min.compaction.lag.ms" => self.min_compaction_lag_ms.to_string(),
+            "min.insync.replicas" => self.min_insync_replicas.to_string(),
             "retention.bytes" => self.retention_bytes.to_string(),
             "retention.ms" => self.retention_ms.to_string(),
             "segment.bytes" => self.segment_bytes.to_string(),
@@ -193,6 +198,7 @@ mod tests {
         for (name, value) in [
             ("retention.ms", "-2"),
             ("retention.ms", "soon"),
+            ("min.insync.replicas", "0"),
             ("segment.bytes", "1000"),
             ("max.message.bytes", "3000000000"),
             ("min.cleanable.dirty.ratio", "1.5"),

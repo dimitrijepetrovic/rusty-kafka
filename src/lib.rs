@@ -13,6 +13,8 @@ pub mod metadata;
 mod offsets;
 mod pool;
 pub mod raft;
+pub mod replica;
+mod replication;
 pub mod server;
 pub mod transactions;
 mod upkeep;

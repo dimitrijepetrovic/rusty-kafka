@@ -36,7 +36,7 @@ use crate::catalog::{ApiError, ApiResult, Catalog, Topic, check_name};
 use crate::config::{CLEANUP_POLICY, Kind, Overrides, SETTINGS, TopicSettings, list};
 use crate::group::Client;
 use crate::groups::Groups;
-use crate::log::LEADER_EPOCH;
+use crate::log::{Appended, Partition};
 use crate::metadata::Address;
 use crate::raft::NodeId;
 use crate::transactions::Transactions;
@@ -140,7 +140,9 @@ impl Broker {
             RequestKind::ApiVersions(_) => ResponseKind::ApiVersions(api_versions(0)),
             RequestKind::Produce(r) => {
                 let acks = r.acks;
-                let response = block_in_place(|| self.produce(r, version));
+                let deadline = Instant::now() + Duration::from_millis(r.timeout_ms.max(0) as u64);
+                let (mut response, pending) = block_in_place(|| self.produce(r, version));
+                confirm(&mut response, pending, deadline).await;
                 if acks == 0 {
                     let failed = response.responses.iter().flat_map(|t| &t.partition_responses);
                     // Closing is the only way to tell this client about a failure.
@@ -220,7 +222,8 @@ impl Broker {
         }
     }
 
-    pub(crate) fn produce(&self, request: ProduceRequest, version: i16) -> ProduceResponse {
+    /// Also returns the batches that must reach other nodes before the answer is true.
+    pub(crate) fn produce(&self, request: ProduceRequest, version: i16) -> (ProduceResponse, Vec<Pending>) {
         let now = now_ms();
         let acks_valid = (-1..=1).contains(&request.acks);
         let topics: Vec<_> = request
@@ -250,12 +253,14 @@ impl Broker {
         let enlist = |slot| self.enlist(id, slot, &batches, version >= 12);
         let transaction = slot.as_ref().map(|slot| slot.as_ref().map_err(|e| *e).and_then(enlist));
 
+        let mut pending = Vec::new();
         let responses = request
             .topic_data
             .into_iter()
             .zip(&topics)
-            .map(|(t, topic)| {
-                let partitions = t.partition_data.iter().map(|p| {
+            .enumerate()
+            .map(|(i, (t, topic))| {
+                let partitions = t.partition_data.iter().enumerate().map(|(j, p)| {
                     let result = (|| {
                         if !acks_valid {
                             return Err(ResponseError::InvalidRequiredAcks);
@@ -273,7 +278,19 @@ impl Broker {
                             let sender = (header.producer_id, header.producer_epoch);
                             transaction.check(sender, (topic.id, p.index))?;
                         }
-                        partition.append(&records, &header)
+                        let min_isr = match topic.placement(p.index) {
+                            // More than there can be would never work.
+                            Some(p) if request.acks == -1 => {
+                                p.replicas.len().min(topic.settings.min_insync_replicas as usize)
+                            }
+                            _ => 1,
+                        };
+                        let appended = partition.append_if(&records, &header, min_isr)?;
+                        if request.acks == -1 && partition.is_confirmed(&appended, min_isr) != Ok(true) {
+                            let partition = Arc::clone(partition);
+                            pending.push(Pending { place: (i, j), partition, appended, min_isr });
+                        }
+                        Ok(appended.base_offset)
                     })();
                     PartitionProduceResponse::default()
                         .with_index(p.index)
@@ -287,7 +304,7 @@ impl Broker {
                     .with_partition_responses(partitions)
             })
             .collect();
-        ProduceResponse::default().with_responses(responses)
+        (ProduceResponse::default().with_responses(responses), pending)
     }
 
     /// Answers once `min_bytes` are available, something failed, or time is up.
@@ -300,16 +317,17 @@ impl Broker {
         }
         let deadline = Instant::now() + Duration::from_millis(request.max_wait_ms.max(0) as u64);
         let min_bytes = request.min_bytes.max(0) as usize;
-        let topics: Vec<_> =
-            request.topics.iter().map(|t| self.lookup(version >= 13, &t.topic, t.topic_id)).collect();
         loop {
+            // Another node may lead by the next time.
+            let topics: Vec<_> =
+                request.topics.iter().map(|t| self.lookup(version >= 13, &t.topic, t.topic_id)).collect();
             let waiter = Arc::new(Notify::new());
-            // Registered before reading, so an append in between is not missed.
+            // Registered before reading, so nothing in between is missed.
             if min_bytes > 0 {
                 for (t, topic) in request.topics.iter().zip(&topics) {
                     let Ok(topic) = topic else { continue };
                     for partition in t.partitions.iter().filter_map(|p| topic.partition(p.partition).ok()) {
-                        partition.notify_on_append(&waiter);
+                        partition.notify_on_change(&waiter);
                     }
                 }
             }
@@ -334,32 +352,40 @@ impl Broker {
                 let found = (|| {
                     let topic = topic.as_ref().map_err(|e| *e)?;
                     let partition = topic.partition(p.partition_index)?;
-                    check_epoch(p.current_leader_epoch)?;
+                    let epoch = check_epoch(partition, p.current_leader_epoch)?;
                     // Taken first: what is found later may be beyond it, but not hidden.
-                    let end = if committed {
-                        partition.log().last_stable_offset()
-                    } else {
-                        partition.log().end_offset()
+                    let (start, end, catching_up) = {
+                        let log = partition.log();
+                        let end = if committed { log.last_stable_offset() } else { log.high_watermark() };
+                        (log.start_offset(), end, log.is_catching_up())
                     };
-                    let visible = |found: Option<(i64, i64)>| found.filter(|f| !committed || f.0 < end);
-                    match p.timestamp {
-                        LATEST => Ok(Some((end, -1))),
-                        // Without tiered storage, all data is local.
-                        EARLIEST | EARLIEST_LOCAL => Ok(Some((partition.log().start_offset(), -1))),
-                        LATEST_TIERED => Ok(None),
-                        MAX_TIMESTAMP => partition.offset_of_max_time().map(visible),
-                        t if t >= 0 => partition.offset_for_time(t).map(visible),
-                        _ => Err(ResponseError::UnsupportedVersion),
+                    if catching_up && !matches!(p.timestamp, EARLIEST | EARLIEST_LOCAL) {
+                        // Another leader may have told clients about a later end.
+                        return Err(match version {
+                            5.. => ResponseError::OffsetNotAvailable,
+                            _ => ResponseError::LeaderNotAvailable,
+                        });
                     }
+                    let visible = |found: Option<(i64, i64)>| found.filter(|f| !committed || f.0 < end);
+                    let found = match p.timestamp {
+                        LATEST => return Ok(Some((end, -1, epoch))),
+                        // Without tiered storage, all data is local.
+                        EARLIEST | EARLIEST_LOCAL => Some((start, -1)),
+                        LATEST_TIERED => None,
+                        MAX_TIMESTAMP => visible(partition.offset_of_max_time()?),
+                        t if t >= 0 => visible(partition.offset_for_time(t)?),
+                        _ => return Err(ResponseError::UnsupportedVersion),
+                    };
+                    Ok(found.map(|(offset, time)| (offset, time, partition.log().epoch_at(offset))))
                 })();
                 let mut response = ListOffsetsPartitionResponse::default()
                     .with_partition_index(p.partition_index)
                     .with_error_code(code(&found));
-                if let Ok(Some((offset, timestamp))) = found {
+                if let Ok(Some((offset, timestamp, epoch))) = found {
                     response.offset = offset;
                     response.timestamp = timestamp;
                     if version >= 4 {
-                        response.leader_epoch = LEADER_EPOCH;
+                        response.leader_epoch = epoch;
                     }
                 }
                 response
@@ -371,11 +397,12 @@ impl Broker {
     }
 
     fn metadata(&self, request: MetadataRequest, version: i16) -> MetadataResponse {
+        let up = self.brokers();
         let topics = match request.topics {
             // Version 0 has no null, so an empty list means all topics.
-            None => self.catalog.all().iter().map(|t| self.describe(t)).collect(),
+            None => self.catalog.all().iter().map(|t| self.describe(t, &up)).collect(),
             Some(t) if version == 0 && t.is_empty() => {
-                self.catalog.all().iter().map(|t| self.describe(t)).collect()
+                self.catalog.all().iter().map(|t| self.describe(t, &up)).collect()
             }
             Some(topics) => topics
                 .into_iter()
@@ -385,7 +412,7 @@ impl Broker {
                         None => self.lookup(true, "", t.topic_id),
                     };
                     match found {
-                        Ok(topic) => self.describe(&topic),
+                        Ok(topic) => self.describe(&topic, &up),
                         Err(e) => MetadataResponseTopic::default()
                             .with_error_code(e.code())
                             .with_name(t.name)
@@ -394,7 +421,7 @@ impl Broker {
                 })
                 .collect(),
         };
-        let brokers = self.brokers().into_iter().map(|(id, address)| {
+        let brokers = up.into_iter().map(|(id, address)| {
             MetadataResponseBroker::default()
                 .with_node_id(BrokerId(id))
                 .with_host(string(address.host))
@@ -417,7 +444,9 @@ impl Broker {
         if !(allowed && self.auto_create_topics) {
             return Err(ResponseError::UnknownTopicOrPartition);
         }
-        match self.catalog.create(name, self.catalog.defaults.partitions, vec![], Overrides::new(), false) {
+        let defaults = &self.catalog.defaults;
+        let (partitions, replication) = (defaults.partitions, defaults.replication);
+        match self.catalog.create(name, partitions, replication, vec![], Overrides::new(), false) {
             // Another connection may have created it just now.
             Ok(_) | Err(ApiError(ResponseError::TopicAlreadyExists, _)) => {
                 self.catalog.by_name(name).ok_or(ResponseError::UnknownTopicOrPartition)
@@ -426,16 +455,28 @@ impl Broker {
         }
     }
 
-    fn describe(&self, topic: &Topic) -> MetadataResponseTopic {
+    fn describe(&self, topic: &Topic, up: &BTreeMap<NodeId, Address>) -> MetadataResponseTopic {
         let partitions = (0..topic.len())
             .map(|i| {
-                let leader = BrokerId(topic.leader(i).unwrap_or(self.node_id));
-                MetadataResponsePartition::default()
-                    .with_partition_index(i)
-                    .with_leader_id(leader)
-                    .with_leader_epoch(LEADER_EPOCH)
-                    .with_replica_nodes(vec![leader])
-                    .with_isr_nodes(vec![leader])
+                let response = MetadataResponsePartition::default().with_partition_index(i);
+                let Some(p) = topic.placement(i) else {
+                    let me = BrokerId(self.node_id);
+                    return response
+                        .with_leader_id(me)
+                        .with_leader_epoch(0)
+                        .with_replica_nodes(vec![me])
+                        .with_isr_nodes(vec![me]);
+                };
+                let ids = |nodes: &[NodeId]| nodes.iter().copied().map(BrokerId).collect();
+                let offline: Vec<_> = p.replicas.iter().copied().filter(|n| !up.contains_key(n)).collect();
+                let error = p.leader.map_or(ResponseError::LeaderNotAvailable.code(), |_| 0);
+                response
+                    .with_error_code(error)
+                    .with_leader_id(BrokerId(p.leader.unwrap_or(-1)))
+                    .with_leader_epoch(p.epoch)
+                    .with_replica_nodes(ids(&p.replicas))
+                    .with_isr_nodes(ids(&p.isr))
+                    .with_offline_replicas(ids(&offline))
             })
             .collect();
         MetadataResponseTopic::default()
@@ -449,10 +490,10 @@ impl Broker {
             let result = self.create_topic(&t, request.validate_only);
             let response = CreatableTopicResult::default().with_name(t.name);
             match result {
-                Ok((id, partitions, overrides, settings)) => response
+                Ok((id, partitions, replication, overrides, settings)) => response
                     .with_topic_id(id)
                     .with_num_partitions(partitions)
-                    .with_replication_factor(1)
+                    .with_replication_factor(replication as i16)
                     .with_configs(Some(
                         config_entries(&overrides, &settings)
                             .map(|(name, _, value, source)| {
@@ -475,8 +516,12 @@ impl Broker {
         &self,
         t: &CreatableTopic,
         dry_run: bool,
-    ) -> Result<(Uuid, i32, Overrides, TopicSettings), ApiError> {
+    ) -> ApiResult<(Uuid, i32, usize, Overrides, TopicSettings)> {
         let mut partitions = t.num_partitions;
+        let mut replication = match t.replication_factor {
+            -1 => self.catalog.defaults.replication,
+            n => usize::try_from(n).unwrap_or(0),
+        };
         let mut nodes = Vec::new();
         if !t.assignments.is_empty() {
             let mut assignments: Vec<_> = t.assignments.iter().collect();
@@ -489,14 +534,13 @@ impl Broker {
                 ));
             }
             nodes = self.assignment(assignments.iter().map(|a| a.broker_ids.as_slice()))?;
-        } else if t.replication_factor != 1 && t.replication_factor != -1 {
-            return Err(ApiError(
-                ResponseError::InvalidReplicationFactor,
-                format!(
-                    "Unable to replicate the partition {} time(s): partitions have one replica only.",
-                    t.replication_factor
-                ),
-            ));
+            replication = nodes.first().map_or(1, Vec::len);
+            if replication == 0 {
+                return Err(ApiError(
+                    ResponseError::InvalidReplicaAssignment,
+                    "Every partition needs a broker.".into(),
+                ));
+            }
         }
         if partitions == -1 {
             partitions = self.catalog.defaults.partitions;
@@ -506,8 +550,8 @@ impl Broker {
             overrides.insert(c.name.to_string(), required(&c.name, c.value.as_ref())?);
         }
         let settings = self.catalog.defaults.settings.with(&overrides)?;
-        let id = self.catalog.create(&t.name, partitions, nodes, overrides.clone(), dry_run)?;
-        Ok((id, partitions, overrides, settings))
+        let id = self.catalog.create(&t.name, partitions, replication, nodes, overrides.clone(), dry_run)?;
+        Ok((id, partitions, replication, overrides, settings))
     }
 
     /// Where clients reach the brokers.
@@ -520,22 +564,19 @@ impl Broker {
         brokers
     }
 
-    /// The nodes asked for, each partition having exactly one.
-    fn assignment<'a>(&self, replicas: impl Iterator<Item = &'a [BrokerId]>) -> ApiResult<Vec<NodeId>> {
-        let nodes: Option<Vec<_>> =
-            replicas.map(|r| if let [node] = r { Some(node.0) } else { None }).collect();
-        match nodes {
-            Some(nodes) if self.catalog.is_member() => Ok(nodes),
-            Some(nodes) if nodes.iter().all(|n| *n == self.node_id) => Ok(Vec::new()),
-            Some(_) => Err(ApiError(
-                ResponseError::InvalidReplicaAssignment,
-                format!("Every partition must be assigned to broker {} only.", self.node_id),
-            )),
-            None => Err(ApiError(
-                ResponseError::InvalidReplicaAssignment,
-                "Every partition must be assigned to one broker, as there is no replication yet.".into(),
-            )),
+    /// The nodes asked for, or nothing if there is no choice.
+    fn assignment<'a>(&self, replicas: impl Iterator<Item = &'a [BrokerId]>) -> ApiResult<Vec<Vec<NodeId>>> {
+        let nodes: Vec<Vec<_>> = replicas.map(|r| r.iter().map(|node| node.0).collect()).collect();
+        if self.catalog.is_member() {
+            return Ok(nodes);
         }
+        if nodes.iter().all(|r| *r == [self.node_id]) {
+            return Ok(Vec::new());
+        }
+        Err(ApiError(
+            ResponseError::InvalidReplicaAssignment,
+            format!("Every partition must be assigned to broker {} only.", self.node_id),
+        ))
     }
 
     fn delete_topics(&self, request: DeleteTopicsRequest, version: i16) -> DeleteTopicsResponse {
@@ -702,9 +743,51 @@ fn change_settings(
     Ok(())
 }
 
-/// Clients send the epoch they last saw, or -1.
-fn check_epoch(epoch: i32) -> Result<(), ResponseError> {
-    if epoch > LEADER_EPOCH { Err(ResponseError::UnknownLeaderEpoch) } else { Ok(()) }
+/// Clients send the epoch they last saw, or -1. Returns the current one.
+fn check_epoch(partition: &Partition, seen: i32) -> Result<i32, ResponseError> {
+    let epoch = partition.log().leads_in().ok_or(ResponseError::NotLeaderOrFollower)?;
+    match seen {
+        _ if seen > epoch => Err(ResponseError::UnknownLeaderEpoch),
+        0.. if seen < epoch => Err(ResponseError::FencedLeaderEpoch),
+        _ => Ok(epoch),
+    }
+}
+
+/// A batch that this node has stored, but maybe not everyone in sync.
+pub(crate) struct Pending {
+    /// Topic and partition in the response, by position.
+    place: (usize, usize),
+    partition: Arc<Partition>,
+    appended: Appended,
+    min_isr: usize,
+}
+
+/// Waits until everyone in sync has all batches, and changes the answers of those for
+/// which that does not happen in time.
+async fn confirm(response: &mut ProduceResponse, mut pending: Vec<Pending>, deadline: Instant) {
+    let mut refuse = |(topic, partition): (usize, usize), e: ResponseError| {
+        let answer = &mut response.responses[topic].partition_responses[partition];
+        answer.error_code = e.code();
+        answer.base_offset = -1;
+    };
+    loop {
+        let waiter = Arc::new(Notify::new());
+        pending.iter().for_each(|p| p.partition.notify_on_change(&waiter));
+        pending.retain(|p| match p.partition.is_confirmed(&p.appended, p.min_isr) {
+            Ok(confirmed) => !confirmed,
+            Err(e) => {
+                refuse(p.place, e);
+                false
+            }
+        });
+        if pending.is_empty() {
+            return;
+        }
+        if timeout_at(deadline, waiter.notified()).await.is_err() {
+            pending.iter().for_each(|p| refuse(p.place, ResponseError::RequestTimedOut));
+            return;
+        }
+    }
 }
 
 /// Reads whatever is available now. Also returns its size and whether any partition failed.
@@ -725,7 +808,7 @@ fn fetch_once(
                 let result = (|| {
                     let topic = topic.as_ref().map_err(|e| *e)?;
                     let partition = topic.partition(p.partition)?;
-                    check_epoch(p.current_leader_epoch)?;
+                    check_epoch(partition, p.current_leader_epoch)?;
                     let room = (p.partition_max_bytes.max(0) as usize).min(limit.saturating_sub(total));
                     // One batch always gets through, or a consumer whose limits
                     // are smaller than the next batch would be stuck forever.
@@ -745,7 +828,7 @@ fn fetch_once(
                         });
                         response
                             .with_aborted_transactions(committed.then(|| aborted.collect()))
-                            .with_high_watermark(f.end_offset)
+                            .with_high_watermark(f.high_watermark)
                             .with_last_stable_offset(f.last_stable_offset)
                             .with_log_start_offset(f.start_offset)
                             .with_records(Some(f.records))

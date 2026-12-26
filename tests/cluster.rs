@@ -16,6 +16,7 @@ use kafka_protocol::messages::delete_topics_request::DeleteTopicState;
 use kafka_protocol::messages::incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
 use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
 use kafka_protocol::messages::*;
+use kafka_protocol::records::RecordBatchDecoder;
 use rusty_kafka::catalog::Catalog;
 use rusty_kafka::cluster::{Cluster, Config, Proposal};
 use rusty_kafka::metadata::{Address, Metadata};
@@ -155,6 +156,18 @@ fn leaders(m: &MetadataResponse, wanted: &str) -> Vec<i32> {
     topic(m, wanted).map(|t| t.partitions.iter().map(|p| p.leader_id.0).collect()).unwrap_or_default()
 }
 
+fn without_epochs(m: &MetadataResponse) -> Vec<metadata_response::MetadataResponseTopic> {
+    let mut topics = m.topics.clone();
+    topics.iter_mut().flat_map(|t| &mut t.partitions).for_each(|p| p.leader_epoch = 0);
+    topics
+}
+
+/// The first partition of a topic, if it has a leader: that leader and the number of nodes in sync.
+fn state(m: &MetadataResponse, wanted: &str) -> Option<(i32, usize)> {
+    let p = &topic(m, wanted)?.partitions[0];
+    (p.error_code == 0).then_some((p.leader_id.0, p.isr_nodes.len()))
+}
+
 async fn try_create(c: &mut Client, request: &CreateTopicsRequest) -> i16 {
     c.call(&request.clone().with_timeout_ms(10_000), 7).await.topics[0].error_code
 }
@@ -174,8 +187,32 @@ async fn read(c: &mut Client, topic: &str, partition: i32) -> Result<usize, i16>
     if p.error_code == 0 { Ok(p.records.as_ref().map_or(0, |r| r.len())) } else { Err(p.error_code) }
 }
 
+/// All records that consumers may see in the first partition.
+async fn read_all(c: &mut Client, topic: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    loop {
+        let mut request = fetch(topic, Uuid::nil(), 12, values.len() as i64);
+        request.max_wait_ms = 100;
+        let mut response = c.call(&request, 12).await;
+        let p = &mut response.responses[0].partitions[0];
+        assert_eq!(p.error_code, 0);
+        let mut records = p.records.take().unwrap_or_default();
+        if records.is_empty() {
+            return values;
+        }
+        for r in RecordBatchDecoder::decode_all(&mut records).unwrap().into_iter().flat_map(|s| s.records) {
+            assert_eq!(r.offset, values.len() as i64);
+            values.push(String::from_utf8(r.value.unwrap().to_vec()).unwrap());
+        }
+    }
+}
+
 async fn set_retention(c: &mut Client, topic: &str, value: &str) -> i16 {
-    let config = AlterableConfig::default().with_name(s("retention.ms")).with_value(Some(s(value)));
+    set_config(c, topic, "retention.ms", value).await
+}
+
+async fn set_config(c: &mut Client, topic: &str, key: &str, value: &str) -> i16 {
+    let config = AlterableConfig::default().with_name(s(key)).with_value(Some(s(value)));
     let resource = AlterConfigsResource::default()
         .with_resource_type(2)
         .with_resource_name(s(topic))
@@ -321,7 +358,13 @@ async fn a_majority_carries_on_and_the_others_catch_up() {
     }
     nodes.run(&[1, 2, 3]).await;
     let again = nodes.agree(same).await;
-    assert_eq!((&again.topics, &again.cluster_id), (&m.topics, &m.cluster_id));
+    assert_eq!((without_epochs(&again), &again.cluster_id), (without_epochs(&m), &m.cluster_id));
+    // Clients must be able to tell that the leaders have started again.
+    for (new, old) in again.topics.iter().zip(&m.topics) {
+        assert!(
+            new.partitions.iter().zip(&old.partitions).all(|(new, old)| new.leader_epoch > old.leader_epoch)
+        );
+    }
     let mut c = nodes.client(leader).await;
     assert_eq!(read(&mut c, "before", partition).await, Ok(batch("x").len()));
 
@@ -334,4 +377,96 @@ async fn a_majority_carries_on_and_the_others_catch_up() {
         .with_topics(Some(vec![MetadataRequestTopic::default().with_name(Some(name("minority")))]));
     let m = c.call(&request, 12).await;
     assert_eq!(m.topics[0].error_code, ResponseError::UnknownTopicOrPartition.code());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn records_outlive_the_node_that_took_them() {
+    let mut nodes = Nodes::start().await;
+    let mut request = creation("t", 1);
+    request.topics[0].replication_factor = 3;
+    assert_eq!(try_create(&mut nodes.client(1).await, &request).await, 0);
+    let mut c = nodes.client(1).await;
+    assert_eq!(set_config(&mut c, "t", "min.insync.replicas", "2").await, 0);
+
+    let mut written = Vec::new();
+    let mut epoch = -1;
+    for round in 0..4 {
+        let m = nodes.agree(|m| state(m, "t").is_some_and(|(_, isr)| isr == 3)).await;
+        let (leader, _) = state(&m, "t").unwrap();
+        let new_epoch = topic(&m, "t").unwrap().partitions[0].leader_epoch;
+        assert!(new_epoch > epoch);
+        epoch = new_epoch;
+        let mut c = nodes.client(leader).await;
+        for i in 0..50 {
+            let value = format!("{round}-{i}");
+            assert_eq!(write(&mut c, "t", 0, &value).await, 0);
+            written.push(value);
+        }
+        nodes.kill(leader);
+        let m = nodes.agree(|m| state(m, "t").is_some_and(|(new, _)| new != leader)).await;
+        let (next, _) = state(&m, "t").unwrap();
+        assert_eq!(topic(&m, "t").unwrap().partitions[0].offline_replicas, [BrokerId(leader)]);
+        let mut c = nodes.client(next).await;
+        let value = format!("{round}-after");
+        assert_eq!(write(&mut c, "t", 0, &value).await, 0);
+        written.push(value);
+        assert_eq!(read_all(&mut c, "t").await, written);
+        nodes.run(&[leader]).await;
+    }
+    nodes.agree(|m| state(m, "t").is_some_and(|(_, isr)| isr == 3)).await;
+
+    // The same after all have been down.
+    (1..=3).for_each(|id| nodes.kill(id));
+    nodes.run(&[1, 2, 3]).await;
+    let m = nodes.agree(|m| state(m, "t").is_some_and(|(_, isr)| isr == 3)).await;
+    let mut c = nodes.client(state(&m, "t").unwrap().0).await;
+    assert_eq!(read_all(&mut c, "t").await, written);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn producers_learn_when_too_few_have_their_records() {
+    let mut nodes = Nodes::start().await;
+    let mut request = creation("t", -1);
+    request.topics[0].replication_factor = -1;
+    request.topics[0].assignments =
+        vec![CreatableReplicaAssignment::default().with_broker_ids(vec![BrokerId(1), BrokerId(2)])];
+    assert_eq!(try_create(&mut nodes.client(3).await, &request).await, 0);
+    let mut c = nodes.client(1).await;
+    assert_eq!(set_config(&mut c, "t", "min.insync.replicas", "2").await, 0);
+    assert_eq!(write(&mut c, "t", 0, "a").await, 0);
+
+    nodes.kill(2);
+    // It still counts as in sync, but does not answer.
+    let mut request = produce("t", Uuid::nil(), 9, batch("b"));
+    request.timeout_ms = 50;
+    let response = c.call(&request, 9).await;
+    assert_eq!(
+        response.responses[0].partition_responses[0].error_code,
+        ResponseError::RequestTimedOut.code()
+    );
+    // Consumers must not see it before that is decided.
+    assert_eq!(read_all(&mut c, "t").await, ["a"]);
+    nodes.agree(|m| state(m, "t") == Some((1, 1))).await;
+    assert_eq!(read_all(&mut c, "t").await, ["a", "b"]);
+    assert_eq!(write(&mut c, "t", 0, "c").await, ResponseError::NotEnoughReplicas.code());
+    request.acks = 1;
+    request.topic_data[0].partition_data[0].records = Some(batch("d"));
+    assert_eq!(c.call(&request, 9).await.responses[0].partition_responses[0].error_code, 0);
+
+    // Without its only node in sync, the partition waits.
+    nodes.run(&[2]).await;
+    nodes.agree(|m| state(m, "t") == Some((1, 2))).await;
+    assert_eq!(write(&mut c, "t", 0, "e").await, 0);
+    nodes.kill(2);
+    nodes.agree(|m| state(m, "t") == Some((1, 1))).await;
+    nodes.kill(1);
+    nodes.run(&[2]).await;
+    let m = nodes.agree(|m| topic(m, "t").unwrap().partitions[0].leader_id == BrokerId(-1)).await;
+    assert_eq!(topic(&m, "t").unwrap().partitions[0].error_code, ResponseError::LeaderNotAvailable.code());
+    let mut c = nodes.client(2).await;
+    assert_eq!(write(&mut c, "t", 0, "f").await, ResponseError::NotLeaderOrFollower.code());
+    nodes.run(&[1]).await;
+    let m = nodes.agree(|m| state(m, "t").is_some_and(|(_, isr)| isr == 2)).await;
+    assert_eq!(state(&m, "t").unwrap().0, 1);
+    assert_eq!(read_all(&mut nodes.client(1).await, "t").await, ["a", "b", "d", "e"]);
 }

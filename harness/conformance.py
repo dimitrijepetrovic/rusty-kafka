@@ -89,7 +89,7 @@ def topic_create_errors(t):
     return {
         "duplicate": exception(topics(t, "--create", "--topic", "t.dup")),
         "name": exception(topics(t, "--create", "--topic", "bad/name")),
-        "replication": exception(topics(t, "--create", "--topic", "t.rf", "--replication-factor", 3)),
+        "replication": exception(topics(t, "--create", "--topic", "t.rf", "--replication-factor", 4)),
         "partitions": exception(topics(t, "--create", "--topic", "t.zero", "--partitions", 0)),
         "config": exception(topics(t, "--create", "--topic", "t.cfg", "--config", "max.message.bytes=-5")),
     }
@@ -335,7 +335,10 @@ def group_resumes_where_it_stopped(t):
 def group_librdkafka(t):
     create(t, "g-rdkafka", 3)
     lines = [f"m{i}" for i in range(300)]
-    ok(kcat(t, "-P", "-t", "g-rdkafka", stdin="\n".join(lines) + "\n"))
+    # All partitions need some, as the group commits nothing for empty ones, and the
+    # Java client would then start at their end.
+    for p in range(3):
+        ok(kcat(t, "-P", "-t", "g-rdkafka", "-p", str(p), stdin="\n".join(lines[p::3]) + "\n"))
     args = ["-G", "rdkafka", "-X", "auto.offset.reset=earliest", "-q"]
     result = kcat(t, *args, "-e", "g-rdkafka")
     # Kafka says so for a moment after its start, and kcat gives up where others retry.

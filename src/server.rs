@@ -17,7 +17,7 @@ use crate::group::Client;
 use crate::handlers::{APIS, Broker, api_versions};
 
 /// Kafka's `socket.request.max.bytes`.
-const MAX_REQUEST: usize = 100 * 1024 * 1024;
+pub(crate) const MAX_REQUEST: usize = 100 * 1024 * 1024;
 
 /// Accepts connections, and looks after groups, transactions and logs, until the task is dropped.
 pub async fn serve(listener: TcpListener, broker: Arc<Broker>) {
@@ -58,7 +58,7 @@ async fn connection(socket: TcpStream, peer: SocketAddr, broker: &Broker) -> any
     let mut client = Client { id: StrBytes::default(), host: format!("/{}", peer.ip()) };
     // Requests are handled one at a time: clients rely on responses, and on
     // pipelined produce requests, staying in order.
-    while let Some(request) = read_frame(&mut read).await? {
+    while let Some(request) = read_frame(&mut read, MAX_REQUEST).await? {
         if let Some(mut response) = process(request, broker, &mut client).await? {
             write.write_all_buf(&mut response).await?;
         }
@@ -66,14 +66,17 @@ async fn connection(socket: TcpStream, peer: SocketAddr, broker: &Broker) -> any
     Ok(())
 }
 
-pub(crate) async fn read_frame(read: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Option<Bytes>> {
+pub(crate) async fn read_frame(
+    read: &mut (impl AsyncRead + Unpin),
+    max: usize,
+) -> anyhow::Result<Option<Bytes>> {
     let len = match read.read_u32().await {
         Ok(len) => len as usize,
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     // 8 bytes hold the API key, version and correlation id.
-    ensure!((8..=MAX_REQUEST).contains(&len), "invalid request size {len}");
+    ensure!((8..=max).contains(&len), "invalid request size {len}");
     // Grow as data arrives, so that a bare length cannot claim much memory.
     let mut frame = BytesMut::with_capacity(len.min(1 << 20));
     let mut rest = read.take(len as u64);

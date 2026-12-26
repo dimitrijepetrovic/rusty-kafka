@@ -5,8 +5,12 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 from pathlib import Path
+
+# So that `finally` also stops the brokers when a script is told to end.
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
 ROOT = Path(__file__).resolve().parent.parent
 KAFKA = ROOT / "build" / "kafka_2.13-4.4.0"
@@ -163,11 +167,14 @@ class RustyNode(Rusty):
 
     def command(self):
         nodes = ",".join(f"{n}=127.0.0.1:{19390 + n}" for n in (1, 2, 3))
-        return super().command() + ["--node-id", str(self.node), "--cluster", nodes]
+        return super().command() + [
+            "--node-id", str(self.node), "--cluster", nodes,
+            "--default-replication-factor", "3", "--min-insync-replicas", "2",
+        ]
 
 
 class RustyCluster:
-    """Three nodes. There is no replication yet, so killing means killing all."""
+    """Three nodes, each with a copy of everything. `kill` kills all of them."""
 
     name = "rusty-cluster"
     # Transactions are refused in a cluster until their state is replicated.

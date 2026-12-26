@@ -380,6 +380,9 @@ impl Broker {
         // else would ever end such a transaction.
         for topic in self.catalog.all() {
             for (index, partition) in topic.local() {
+                if partition.log().leads_in().is_none() {
+                    continue;
+                }
                 let producers = partition.log().producers();
                 for p in producers.iter().filter(|p| p.open_from.is_some()) {
                     if open.contains(&(p.id, (topic.id, index))) {
@@ -864,8 +867,11 @@ mod tests {
     const OLD: i16 = 4;
 
     fn broker(dir: &Path) -> Broker {
-        let catalog =
-            Catalog::open(dir, Defaults { partitions: 1, settings: TopicSettings::default() }).unwrap();
+        let catalog = Catalog::open(
+            dir,
+            Defaults { partitions: 1, replication: 1, settings: TopicSettings::default() },
+        )
+        .unwrap();
         let settings = Settings {
             initial_rebalance_delay: Duration::ZERO,
             offsets_retention: Duration::from_secs(3600),
@@ -883,7 +889,7 @@ mod tests {
             transaction_check_interval: Duration::MAX,
         };
         if broker.catalog.by_name("t").is_none() {
-            broker.catalog.create("t", 2, vec![], Overrides::default(), false).unwrap();
+            broker.catalog.create("t", 2, 1, vec![], Overrides::default(), false).unwrap();
         }
         broker.resume_transactions();
         broker
@@ -928,7 +934,7 @@ mod tests {
                 .with_acks(-1)
                 .with_transactional_id(Some(TransactionalId(string("x"))))
                 .with_topic_data(vec![topic]);
-            result(self.produce(r, version).responses[0].partition_responses[0].error_code)
+            result(self.produce(r, version).0.responses[0].partition_responses[0].error_code)
         }
 
         fn offset(&self, p: Identity, offset: i64) -> Outcome<()> {
@@ -1202,7 +1208,7 @@ mod tests {
         b.offset(p, 7).unwrap();
         let topic = b.catalog.by_name("t").unwrap();
         b.catalog.delete(&topic).unwrap();
-        b.catalog.create("t", 2, vec![], Overrides::default(), false).unwrap();
+        b.catalog.create("t", 2, 1, vec![], Overrides::default(), false).unwrap();
         assert_ne!(b.catalog.by_name("t").unwrap().id, topic.id);
         assert!(b.finish(p, true, NEW).is_ok());
         assert_eq!((b.ends(0), b.group_offset()), ((0, 0), Ok(-1)));

@@ -24,7 +24,7 @@ use tokio::net::TcpStream;
 use uuid::Uuid;
 
 pub fn defaults() -> Defaults {
-    Defaults { partitions: 1, settings: TopicSettings::default() }
+    Defaults { partitions: 1, replication: 1, settings: TopicSettings::default() }
 }
 
 pub fn broker(dir: &Path, catalog: Arc<Catalog>, node_id: i32, port: u16) -> Arc<Broker> {

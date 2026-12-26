@@ -22,20 +22,28 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail, ensure};
 use kafka_protocol::ResponseError;
 use tokio::runtime::Handle;
+use tokio::sync::watch;
+use tokio::time::timeout;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::cluster::{Proposal, Proposals};
 use crate::config::{Overrides, TopicSettings};
 use crate::log::{Limits, Log, Partition};
-use crate::metadata::{Address, Command, Metadata, PRODUCER_ID_BLOCK, TopicMeta, fail};
+use crate::metadata::{Address, Broker, Command, Metadata, PRODUCER_ID_BLOCK, Placement, TopicMeta, fail};
 pub use crate::metadata::{ApiError, ApiResult};
 use crate::raft::{self, NodeId};
+
+/// How long to wait for the others to know that this node stops.
+const FAREWELL: Duration = Duration::from_secs(2);
+/// Three ticks of the cluster, as it runs in production.
+const LAST_WORDS: Duration = Duration::from_millis(300);
 
 pub struct Topic {
     pub name: String,
@@ -43,8 +51,10 @@ pub struct Topic {
     pub overrides: Overrides,
     /// The broker's defaults with `overrides` on top.
     pub settings: TopicSettings,
-    /// See [`TopicMeta::leaders`].
-    leaders: Vec<NodeId>,
+    /// See [`TopicMeta::placement`].
+    placement: Vec<Placement>,
+    /// This node, if it belongs to a cluster.
+    me: Option<NodeId>,
     /// One for each partition. `None` for those on other nodes.
     logs: Vec<Option<Arc<Partition>>>,
 }
@@ -66,21 +76,23 @@ impl Topic {
     /// A partition that this node leads.
     pub fn partition(&self, index: i32) -> Result<&Arc<Partition>, ResponseError> {
         let log = usize::try_from(index).ok().and_then(|i| self.logs.get(i));
-        log.ok_or(ResponseError::UnknownTopicOrPartition)?.as_ref().ok_or(ResponseError::NotLeaderOrFollower)
+        let log = log.ok_or(ResponseError::UnknownTopicOrPartition)?.as_ref();
+        let leads = self.placement(index).is_none_or(|p| p.leader == self.me);
+        log.filter(|_| leads).ok_or(ResponseError::NotLeaderOrFollower)
     }
 
-    /// The partitions on this node.
+    /// The partitions on this node, as leader or follower.
     pub fn local(&self) -> impl Iterator<Item = (i32, &Arc<Partition>)> {
         (0..).zip(&self.logs).filter_map(|(i, log)| Some((i, log.as_ref()?)))
     }
 
     /// `None` without a cluster.
-    pub fn leader(&self, index: i32) -> Option<NodeId> {
-        self.leaders.get(usize::try_from(index).ok()?).copied()
+    pub fn placement(&self, index: i32) -> Option<&Placement> {
+        self.placement.get(usize::try_from(index).ok()?)
     }
 
     fn matches(&self, meta: &TopicMeta) -> bool {
-        self.overrides == meta.config && self.len() == meta.partitions && self.leaders == meta.leaders
+        self.overrides == meta.config && self.len() == meta.partitions && self.placement == meta.placement
     }
 }
 
@@ -90,7 +102,7 @@ struct Live {
     by_id: HashMap<Uuid, Arc<Topic>>,
     /// Copies, for requests that must not wait for a change to reach the disk.
     cluster_id: String,
-    brokers: BTreeMap<NodeId, Address>,
+    brokers: BTreeMap<NodeId, Broker>,
 }
 
 impl Live {
@@ -104,6 +116,7 @@ impl Live {
 #[derive(Debug, Clone)]
 pub struct Defaults {
     pub partitions: i32,
+    pub replication: usize,
     pub settings: TopicSettings,
 }
 
@@ -112,6 +125,13 @@ struct Member {
     id: NodeId,
     nodes: Vec<NodeId>,
     proposals: Arc<Proposals>,
+    /// Tells this run of the broker from earlier ones.
+    session: Uuid,
+    /// Set once clients can be sent here.
+    address: OnceLock<Address>,
+    /// Told when anything has changed.
+    changes: watch::Sender<()>,
+    leaving: watch::Sender<bool>,
 }
 
 pub struct Catalog {
@@ -140,7 +160,15 @@ impl Catalog {
         id: NodeId,
         nodes: impl Iterator<Item = NodeId>,
     ) -> anyhow::Result<Self> {
-        let member = Member { id, nodes: nodes.collect(), proposals: Arc::default() };
+        let member = Member {
+            id,
+            nodes: nodes.collect(),
+            proposals: Arc::default(),
+            session: Uuid::new_v4(),
+            address: OnceLock::new(),
+            changes: watch::Sender::default(),
+            leaving: watch::Sender::default(),
+        };
         Self::open_as(dir, defaults, Some(member))
     }
 
@@ -186,7 +214,12 @@ impl Catalog {
                 Log::open(&catalog.partition_dir(meta.id, i), limits)
                     .with_context(|| format!("opening {name}-{i}"))
             };
-            live.insert(catalog.topic(name, meta, open)?);
+            let topic = catalog.topic(name, meta, open)?;
+            if catalog.is_member() {
+                // What this node was before may not be true any more.
+                topic.local().for_each(|(_, p)| p.retire());
+            }
+            live.insert(topic);
         }
         for entry in fs::read_dir(dir.join("topics"))? {
             let entry = entry?;
@@ -217,9 +250,9 @@ impl Catalog {
         let me = self.member.as_ref().map(|m| m.id);
         let mut logs = Vec::with_capacity(meta.partitions as usize);
         for i in 0..meta.partitions {
-            logs.push(if let Some(open) = old.as_ref().and_then(|t| t.partition(i).ok()) {
+            logs.push(if let Some(open) = old.as_ref().and_then(|t| t.logs.get(i as usize)?.as_ref()) {
                 Some(Arc::clone(open))
-            } else if meta.leaders.get(i as usize).copied() == me {
+            } else if me.is_none_or(|me| meta.placement[i as usize].replicas.contains(&me)) {
                 Some(Arc::new(Partition::new(log(i, Limits::from(&settings))?)))
             } else {
                 None
@@ -230,7 +263,8 @@ impl Catalog {
             id: meta.id,
             overrides: meta.config.clone(),
             settings,
-            leaders: meta.leaders.clone(),
+            placement: meta.placement.clone(),
+            me,
             logs,
         })
     }
@@ -259,9 +293,38 @@ impl Catalog {
         self.live().cluster_id.clone()
     }
 
-    /// All brokers of the cluster, running or not. Empty without a cluster.
+    /// The brokers that are running. Empty without a cluster.
     pub fn brokers(&self) -> BTreeMap<NodeId, Address> {
-        self.live().brokers.clone()
+        let live = self.live();
+        live.brokers.iter().filter(|(_, b)| b.up).map(|(node, b)| (*node, b.address.clone())).collect()
+    }
+
+    /// Runs that are up, by node.
+    pub(crate) fn sessions(&self) -> BTreeMap<NodeId, Uuid> {
+        self.live().brokers.iter().filter(|(_, b)| b.up).map(|(node, b)| (*node, b.session)).collect()
+    }
+
+    /// The topics with these ids, as they are while `session` is the current run of
+    /// `node`. `None` if it is not.
+    pub(crate) fn topics_for(
+        &self,
+        node: NodeId,
+        session: Uuid,
+        ids: impl Iterator<Item = Uuid>,
+    ) -> Option<HashMap<Uuid, Arc<Topic>>> {
+        let live = self.live();
+        live.brokers.get(&node).filter(|b| b.up && b.session == session)?;
+        Some(ids.filter_map(|id| Some((id, Arc::clone(live.by_id.get(&id)?)))).collect())
+    }
+
+    /// This run of this node, if it belongs to a cluster.
+    pub(crate) fn session(&self) -> Option<Uuid> {
+        self.member.as_ref().map(|m| m.session)
+    }
+
+    /// Sees every change to what this node knows of the cluster.
+    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+        self.member.as_ref().map_or_else(|| watch::channel(()).1, |m| m.changes.subscribe())
     }
 
     pub fn metadata(&self) -> Metadata {
@@ -287,12 +350,55 @@ impl Catalog {
     /// everything that was agreed on before. Keeps trying until dropped.
     pub async fn join(&self, address: Address) {
         let Some(member) = &self.member else { return };
-        let command =
-            Command::Register { node: member.id, address, cluster_id: Uuid::new_v4().simple().to_string() };
+        self.register(member, address.clone()).await;
+        info!("joined cluster {} as node {}", self.cluster_id(), member.id);
+        let _ = member.address.set(address);
+        // For `stay`, which can do nothing without the address.
+        member.changes.send_replace(());
+    }
+
+    async fn register(&self, member: &Member, address: Address) {
+        let cluster_id = Uuid::new_v4().simple().to_string();
+        let command = Command::Register { node: member.id, address, cluster_id, session: member.session };
         while let Err(ApiError(_, message)) = member.proposals.submit(command.clone()).await {
             warn!("could not join the cluster yet: {message}");
         }
-        info!("joined cluster {} as node {}", self.cluster_id(), member.id);
+    }
+
+    /// Corrects the others whenever they take this node to be down.
+    pub(crate) async fn stay(&self) {
+        let Some(member) = &self.member else { return };
+        let (mut changes, mut leaving) = (member.changes.subscribe(), member.leaving.subscribe());
+        loop {
+            tokio::select! {
+                Ok(()) = changes.changed() => {}
+                Ok(_) = leaving.wait_for(|leaving| *leaving) => return,
+                else => return,
+            }
+            // A delayed registration of an earlier run can also be the reason.
+            let down = !self.sessions().get(&member.id).is_some_and(|session| *session == member.session);
+            if let Some(address) = member.address.get().filter(|_| down) {
+                warn!("the others took this node to be down");
+                tokio::select! {
+                    () = self.register(member, address.clone()) => {}
+                    Ok(_) = leaving.wait_for(|leaving| *leaving) => return,
+                }
+            }
+        }
+    }
+
+    /// Hands over to the other nodes before this one stops, if they answer soon.
+    pub async fn leave(&self) {
+        let Some(member) = &self.member else { return };
+        member.leaving.send_replace(true);
+        let command = Command::Down { node: member.id, session: member.session };
+        if !matches!(timeout(FAREWELL, member.proposals.submit(command)).await, Ok(Ok(_))) {
+            warn!("the other nodes do not know that this one stops");
+            return;
+        }
+        // If this node leads the cluster, the others only learn from its next messages
+        // that this is agreed. Without those they would have to elect somebody first.
+        tokio::time::sleep(LAST_WORDS).await;
     }
 
     /// Carries out a command, on all nodes if there is a cluster. May block for long.
@@ -372,9 +478,26 @@ impl Catalog {
         })?;
         *state = next;
 
+        // Until the cluster has heard of this run, others may lead what this node led.
+        let active = self
+            .member
+            .as_ref()
+            .filter(|m| state.brokers.get(&m.id).is_some_and(|b| b.up && b.session == m.session));
+        let now = Instant::now();
         for topic in &changed {
             let limits = Limits::from(&topic.settings);
-            topic.local().for_each(|(_, p)| p.log().set_limits(limits));
+            for (i, p) in topic.local() {
+                p.log().set_limits(limits);
+                match (topic.placement(i), active) {
+                    (Some(placement), Some(member)) => p.assign(member.id, placement, now),
+                    (Some(_), None) => p.retire(),
+                    (None, _) => {}
+                }
+            }
+            let old = self.by_id(topic.id);
+            if old.is_some_and(|old| old.overrides == topic.overrides && old.len() == topic.len()) {
+                continue;
+            }
             info!("topic {}: {} partitions, settings {:?}", topic.name, topic.len(), topic.overrides);
         }
         let mut gone = Vec::new();
@@ -392,8 +515,14 @@ impl Catalog {
             live.cluster_id.clone_from(&state.cluster_id);
             live.brokers.clone_from(&state.brokers);
         }
+        if let Some(member) = &self.member {
+            member.changes.send_replace(());
+        }
         for topic in gone {
-            topic.local().for_each(|(_, p)| p.stop_and_wait());
+            for (_, p) in topic.local() {
+                p.retire();
+                p.stop_and_wait();
+            }
             // The topic is gone either way; a failure here only leaks disk space.
             let dir = self.topic_dir(topic.id);
             match fs::remove_dir_all(&dir) {
@@ -435,25 +564,26 @@ impl Catalog {
     }
 
     /// Creates a topic, or only checks that it could be. `assignment` can name the
-    /// node for each partition.
+    /// nodes for each partition, otherwise `replication` of them are chosen.
     pub fn create(
         &self,
         name: &str,
         partitions: i32,
-        assignment: Vec<NodeId>,
+        replication: usize,
+        assignment: Vec<Vec<NodeId>>,
         overrides: Overrides,
         dry_run: bool,
     ) -> ApiResult<Uuid> {
         check_name(name)?;
         self.defaults.settings.with(&overrides)?;
         let id = if dry_run { Uuid::nil() } else { Uuid::new_v4() };
-        let command =
-            Command::Create { name: name.to_owned(), id, partitions, config: overrides, assignment };
+        let (name, config) = (name.to_owned(), overrides);
+        let command = Command::Create { name, id, partitions, replication, config, assignment };
         if dry_run { self.rehearse(&command) } else { self.execute(command) }.map(|_| id)
     }
 
     /// Raises the number of partitions to `total`.
-    pub fn grow(&self, name: &str, total: i32, assignment: Vec<NodeId>, dry_run: bool) -> ApiResult<()> {
+    pub fn grow(&self, name: &str, total: i32, assignment: Vec<Vec<NodeId>>, dry_run: bool) -> ApiResult<()> {
         let command = Command::Grow { name: name.to_owned(), total, assignment };
         if dry_run { self.rehearse(&command) } else { self.execute(command) }.map(drop)
     }
@@ -601,7 +731,7 @@ mod tests {
     use super::*;
 
     fn defaults() -> Defaults {
-        Defaults { partitions: 1, settings: TopicSettings::default() }
+        Defaults { partitions: 1, replication: 1, settings: TopicSettings::default() }
     }
 
     #[test]
@@ -610,7 +740,7 @@ mod tests {
         let c = Catalog::open(tmp.path(), defaults()).unwrap();
         assert!(Catalog::open(tmp.path(), defaults()).is_err(), "second broker on the same directory");
         let mut config = Overrides::from([("max.message.bytes".into(), "5".into())]);
-        let id = c.create("a.b", 2, vec![], config.clone(), false).unwrap();
+        let id = c.create("a.b", 2, 1, vec![], config.clone(), false).unwrap();
         c.grow("a.b", 3, vec![], false).unwrap();
         let change = |o: &mut Overrides, value: &str| {
             o.insert("retention.ms".into(), value.into());
@@ -621,7 +751,7 @@ mod tests {
         assert_eq!(c.by_id(id).unwrap().overrides, config);
         c.alter("a.b", |o, _| change(o, "7"), false).unwrap();
         change(&mut config, "7").unwrap();
-        c.create("gone", 1, vec![], Overrides::new(), false).unwrap();
+        c.create("gone", 1, 1, vec![], Overrides::new(), false).unwrap();
         c.delete(&c.by_name("gone").unwrap()).unwrap();
         let producer = c.new_producer_id().unwrap();
         let cluster = c.cluster_id();
@@ -641,7 +771,7 @@ mod tests {
     fn bad_topics_are_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let c = Catalog::open(tmp.path(), defaults()).unwrap();
-        let create = |name: &str, n| c.create(name, n, vec![], Overrides::new(), false).map_err(|e| e.0);
+        let create = |name: &str, n| c.create(name, n, 1, vec![], Overrides::new(), false).map_err(|e| e.0);
         create("a.b", 1).unwrap();
         assert_eq!(create("a.b", 1), Err(ResponseError::TopicAlreadyExists));
         assert_eq!(create("a_b", 1), Err(ResponseError::InvalidTopicException));
@@ -654,7 +784,7 @@ mod tests {
     fn missing_metadata_or_log_stops_startup() {
         let tmp = tempfile::tempdir().unwrap();
         let c = Catalog::open(tmp.path(), defaults()).unwrap();
-        let id = c.create("t", 1, vec![], Overrides::new(), false).unwrap();
+        let id = c.create("t", 1, 1, vec![], Overrides::new(), false).unwrap();
         drop(c);
         let meta = fs::read(tmp.path().join("meta.json")).unwrap();
         fs::remove_file(tmp.path().join("meta.json")).unwrap();
@@ -665,7 +795,7 @@ mod tests {
     }
 
     fn member(dir: &Path, id: NodeId) -> anyhow::Result<Catalog> {
-        let defaults = Defaults { partitions: 1, settings: TopicSettings::default() };
+        let defaults = Defaults { partitions: 1, replication: 1, settings: TopicSettings::default() };
         Catalog::open_member(dir, defaults, id, 1..=3)
     }
 
@@ -675,13 +805,19 @@ mod tests {
 
     fn register(node: NodeId) -> Option<Proposal> {
         let address = Address { host: "h".into(), port: 1 };
-        proposal(Command::Register { node, address, cluster_id: "c".into() })
+        proposal(Command::Register {
+            node,
+            address,
+            cluster_id: "c".into(),
+            session: Uuid::from_u128(node as u128),
+        })
     }
 
     fn creation(name: &str, id: Uuid, assignment: Vec<NodeId>) -> Option<Proposal> {
         let partitions = assignment.len() as i32;
         let config = Overrides::new();
-        proposal(Command::Create { name: name.into(), id, partitions, config, assignment })
+        let assignment = assignment.into_iter().map(|node| vec![node]).collect();
+        proposal(Command::Create { name: name.into(), id, partitions, replication: 1, config, assignment })
     }
 
     #[test]
@@ -762,7 +898,7 @@ mod tests {
         drop(member(tmp.path(), 1).unwrap());
         assert!(member(tmp.path(), 1).is_ok());
         assert!(member(tmp.path(), 2).is_err());
-        let defaults = Defaults { partitions: 1, settings: TopicSettings::default() };
+        let defaults = Defaults { partitions: 1, replication: 1, settings: TopicSettings::default() };
         assert!(Catalog::open(tmp.path(), defaults.clone()).is_err());
         fs::write(tmp.path().join("raft.log"), "").unwrap();
         fs::remove_file(tmp.path().join("meta.json")).unwrap();

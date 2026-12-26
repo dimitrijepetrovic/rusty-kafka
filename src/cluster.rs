@@ -12,7 +12,8 @@
 //!
 //! Nodes talk over connections of their own, without encryption or authentication.
 //! Each node opens one to every other node and only sends on it. Whatever is lost
-//! on the way, Raft or the waiting node sends again.
+//! on the way, Raft or the waiting node sends again. Another one, to the same port,
+//! serves to copy partitions; see [`crate::replication`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -35,14 +36,20 @@ use crate::catalog::Catalog;
 use crate::metadata::{ApiResult, Command, Metadata, fail};
 use crate::raft::store::{FILE, Store};
 use crate::raft::{Entry, Message, NodeId, Raft, Snapshot};
-use crate::server::read_frame;
+use crate::replication;
+use crate::server::{MAX_REQUEST, read_frame};
 
 /// Changes when nodes of different versions could misunderstand each other.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 /// How long a request waits to be carried out.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// Ticks after which a command that has not been carried out is sent again.
 const RESEND_TICKS: u64 = 10;
+/// Ticks without a word after which the leader takes a node to be down.
+const DOWN_TICKS: u64 = 30;
+/// How often to check whether followers keep up, and for how long they may not.
+const ISR_CHECK_TICKS: u32 = 5;
+const LAG_TICKS: u32 = 100;
 /// Commands after which a snapshot replaces them.
 const SNAPSHOT_EVERY: u64 = if cfg!(debug_assertions) { 50 } else { 1000 };
 /// Messages that may wait for one node. Beyond that they are dropped.
@@ -50,6 +57,7 @@ const QUEUE: usize = 1000;
 /// Limits on connecting, and on how long sent data may stay unacknowledged.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const SILENCE: Duration = Duration::from_secs(5);
+const RECONNECT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -91,6 +99,9 @@ enum Envelope {
         from: NodeId,
         to: NodeId,
         nodes: Vec<NodeId>,
+        /// Whether the connection is for copying partitions. If so, this is the only envelope.
+        #[serde(default)]
+        copies: bool,
     },
     Raft(Message<Proposal, Metadata>),
     /// To the leader, for it to propose.
@@ -169,6 +180,8 @@ pub struct Cluster {
     now: u64,
     /// Leader and term when commands were last sent.
     sent_to: Option<(NodeId, u64)>,
+    /// The tick at which each node was last heard from.
+    heard: HashMap<NodeId, u64>,
 }
 
 impl Cluster {
@@ -184,7 +197,17 @@ impl Cluster {
         let nodes: Vec<_> = config.nodes.keys().copied().collect();
         let raft = Raft::new(config.id, &nodes, durable, Uuid::new_v4().as_u128() as u64);
         let proposals = Arc::clone(catalog.proposals().context("the catalog is not part of a cluster")?);
-        Ok(Self { config, raft, store, catalog, proposals, peers: HashMap::new(), now: 0, sent_to: None })
+        Ok(Self {
+            config,
+            raft,
+            store,
+            catalog,
+            proposals,
+            peers: HashMap::new(),
+            now: 0,
+            sent_to: None,
+            heard: HashMap::new(),
+        })
     }
 
     /// Takes part until dropped. Returns only if this node cannot go on.
@@ -192,12 +215,18 @@ impl Cluster {
         let mut tasks = JoinSet::new();
         let (received, mut inbox) = mpsc::channel(QUEUE);
         let nodes: Vec<_> = self.config.nodes.keys().copied().collect();
-        tasks.spawn(accept(listener, self.config.id, nodes.clone(), received));
+        tasks.spawn(accept(listener, self.config.id, nodes.clone(), Arc::clone(&self.catalog), received));
         for (node, address) in self.config.nodes.iter().filter(|(node, _)| **node != self.config.id) {
             let (sender, queue) = mpsc::channel(QUEUE);
             self.peers.insert(*node, sender);
-            tasks.spawn(send(self.config.id, *node, address.clone(), nodes.clone(), queue));
+            let peer = Peer { me: self.config.id, id: *node, address: address.clone(), nodes: nodes.clone() };
+            tasks.spawn(copy(peer.clone(), Arc::clone(&self.catalog)));
+            tasks.spawn(send(peer, queue));
         }
+        let (every, lag) = (self.config.tick * ISR_CHECK_TICKS, self.config.tick * LAG_TICKS);
+        tasks.spawn(replication::watch_followers(Arc::clone(&self.catalog), every, lag));
+        let catalog = Arc::clone(&self.catalog);
+        tasks.spawn(async move { catalog.stay().await });
 
         // Creating many logs takes long, and Raft must not fall silent meanwhile.
         let (work, todo) = std::sync::mpsc::channel();
@@ -226,6 +255,11 @@ impl Cluster {
                 _ = ticks.tick() => {
                     self.now += 1;
                     self.raft.tick();
+                    while tasks.try_join_next().is_some() {}
+                    for command in self.missing() {
+                        let proposals = Arc::clone(&proposals);
+                        tasks.spawn(async move { drop(proposals.submit(command).await) });
+                    }
                 }
                 () = proposals.added.notified() => {}
                 result = results.recv() => match result {
@@ -241,7 +275,27 @@ impl Cluster {
         }
     }
 
+    /// Says which nodes are down, if this one leads and has not heard from them lately.
+    fn missing(&mut self) -> Vec<Command> {
+        if self.raft.leader() != Some(self.config.id) {
+            // Whoever is elected gives everyone time to answer.
+            self.heard.clear();
+            return Vec::new();
+        }
+        let mut commands = Vec::new();
+        for (node, session) in self.catalog.sessions() {
+            let heard = self.heard.entry(node).or_insert(self.now);
+            if node != self.config.id && self.now - *heard >= DOWN_TICKS {
+                warn!("node {node} does not answer");
+                *heard = self.now;
+                commands.push(Command::Down { node, session });
+            }
+        }
+        commands
+    }
+
     fn receive(&mut self, from: NodeId, envelope: Envelope) {
+        self.heard.insert(from, self.now);
         match envelope {
             Envelope::Raft(message) => self.raft.receive(from, message),
             // If this is not the leader, the sender will find the right one.
@@ -349,24 +403,51 @@ fn encode(envelope: &Envelope) -> anyhow::Result<Vec<u8>> {
     Ok(frame)
 }
 
-/// Keeps a connection to one node and sends it what comes through `queue`.
-async fn send(
+/// Another node, as seen from this one.
+#[derive(Clone)]
+struct Peer {
     me: NodeId,
-    to: NodeId,
+    id: NodeId,
     address: String,
+    /// All nodes of the cluster.
     nodes: Vec<NodeId>,
-    mut queue: mpsc::Receiver<Envelope>,
-) {
+}
+
+impl Peer {
+    async fn connect(&self, copies: bool) -> anyhow::Result<TcpStream> {
+        let mut socket = timeout(CONNECT_TIMEOUT, TcpStream::connect(&self.address)).await??;
+        socket.set_nodelay(true)?;
+        give_up_on_silence(&socket)?;
+        let nodes = self.nodes.clone();
+        let hello = Envelope::Hello { protocol: PROTOCOL, from: self.me, to: self.id, nodes, copies };
+        socket.write_all(&encode(&hello)?).await?;
+        Ok(socket)
+    }
+}
+
+/// Keeps copying the partitions that `peer` leads.
+async fn copy(peer: Peer, catalog: Arc<Catalog>) {
+    loop {
+        // If this fails, `send` fails too and reports it.
+        if let Ok(socket) = peer.connect(true).await {
+            let (read, write) = socket.into_split();
+            if let Err(e) = replication::follow(&catalog, peer.id, BufReader::new(read), write).await {
+                warn!("copying from node {}: {e:#}", peer.id);
+            }
+        }
+        sleep(RECONNECT).await;
+    }
+}
+
+/// Keeps a connection to one node and sends it what comes through `queue`.
+async fn send(peer: Peer, mut queue: mpsc::Receiver<Envelope>) {
+    let (to, address) = (peer.id, &peer.address);
     let mut reported = false;
     loop {
-        let hello = Envelope::Hello { protocol: PROTOCOL, from: me, to, nodes: nodes.clone() };
         let result: anyhow::Result<()> = async {
-            let mut socket = timeout(CONNECT_TIMEOUT, TcpStream::connect(&address)).await??;
-            socket.set_nodelay(true)?;
-            give_up_on_silence(&socket)?;
+            let socket = peer.connect(false).await?;
             // What waited for the connection is of no use any more.
             while queue.try_recv().is_ok() {}
-            socket.write_all(&encode(&hello)?).await?;
             info!("connected to node {to} at {address}");
             reported = false;
             let (mut read, mut write) = socket.into_split();
@@ -390,7 +471,7 @@ async fn send(
             }
             Err(_) => {}
         }
-        sleep(Duration::from_millis(500)).await;
+        sleep(RECONNECT).await;
     }
 }
 
@@ -415,6 +496,7 @@ async fn accept(
     listener: TcpListener,
     me: NodeId,
     nodes: Vec<NodeId>,
+    catalog: Arc<Catalog>,
     received: mpsc::Sender<(NodeId, Envelope)>,
 ) {
     let mut connections = JoinSet::new();
@@ -428,9 +510,9 @@ async fn accept(
             }
         };
         while connections.try_join_next().is_some() {}
-        let (nodes, received) = (nodes.clone(), received.clone());
+        let (nodes, catalog, received) = (nodes.clone(), Arc::clone(&catalog), received.clone());
         connections.spawn(async move {
-            if let Err(e) = receive_from(socket, me, &nodes, &received).await {
+            if let Err(e) = receive_from(socket, me, &nodes, &catalog, &received).await {
                 warn!("closing connection of {peer} to the cluster port: {e:#}");
             }
         });
@@ -441,18 +523,28 @@ async fn receive_from(
     socket: TcpStream,
     me: NodeId,
     nodes: &[NodeId],
+    catalog: &Catalog,
     received: &mpsc::Sender<(NodeId, Envelope)>,
 ) -> anyhow::Result<()> {
-    let mut read = BufReader::new(socket);
-    let Some(frame) = timeout(CONNECT_TIMEOUT, read_frame(&mut read)).await?? else { return Ok(()) };
-    let Envelope::Hello { protocol, from, to, nodes: theirs } = serde_json::from_slice(&frame)? else {
+    socket.set_nodelay(true)?;
+    give_up_on_silence(&socket)?;
+    let (read, write) = socket.into_split();
+    let mut read = BufReader::new(read);
+    let Some(frame) = timeout(CONNECT_TIMEOUT, read_frame(&mut read, MAX_REQUEST)).await?? else {
+        return Ok(());
+    };
+    let Envelope::Hello { protocol, from, to, nodes: theirs, copies } = serde_json::from_slice(&frame)?
+    else {
         anyhow::bail!("it did not introduce itself");
     };
     ensure!(protocol == PROTOCOL, "node {from} speaks version {protocol} of the protocol, not {PROTOCOL}");
     ensure!(to == me, "node {from} takes this node, {me}, for node {to}");
     ensure!(theirs == nodes, "node {from} was started with the nodes {theirs:?}, this one with {nodes:?}");
     ensure!(from != me && nodes.contains(&from), "it claims to be node {from}");
-    while let Some(frame) = read_frame(&mut read).await? {
+    if copies {
+        return replication::serve(catalog, from, read, write).await;
+    }
+    while let Some(frame) = read_frame(&mut read, MAX_REQUEST).await? {
         if received.send((from, serde_json::from_slice(&frame)?)).await.is_err() {
             break;
         }

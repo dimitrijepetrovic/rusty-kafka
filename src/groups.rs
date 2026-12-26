@@ -675,9 +675,9 @@ mod tests {
         const HOUR: Duration = Duration::from_secs(3600);
         const HOUR_MS: i64 = 3_600_000;
         let tmp = tempfile::tempdir().unwrap();
-        let defaults = Defaults { partitions: 1, settings: TopicSettings::default() };
+        let defaults = Defaults { partitions: 1, replication: 1, settings: TopicSettings::default() };
         let catalog = Catalog::open(tmp.path(), defaults).unwrap();
-        let topic = catalog.create("t", 2, vec![], Overrides::new(), false).unwrap();
+        let topic = catalog.create("t", 2, 1, vec![], Overrides::new(), false).unwrap();
         let settings = Settings { initial_rebalance_delay: Duration::ZERO, offsets_retention: HOUR };
         let groups = Groups::open(tmp.path(), settings, &catalog).unwrap();
         let mut inner = groups.lock();

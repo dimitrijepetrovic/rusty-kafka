@@ -1,12 +1,13 @@
 # rusty-kafka
 
 A message broker in Rust that speaks the Apache Kafka protocol, so existing Kafka clients work with it
-unchanged. It is a learning project: the log is written from scratch, and replication will be too.
+unchanged. It is a learning project: the log and its replication are written from scratch.
 
 Status: a single node stores topics and serves producers, consumers and consumer groups, including
-transactions. Several nodes can form a cluster that shares out the partitions, but **there is no replication
-yet**: see [Clusters](#clusters). As with Kafka, **records older than 7 days are deleted** unless the topic or `--retention-ms` says otherwise. There
-is no authentication or encryption, so keep it on a trusted network.
+transactions. Several nodes can form a cluster that replicates partitions, but **not yet consumer groups and
+transactions**: see [Clusters](#clusters). As with Kafka, **records older than 7 days are deleted** unless
+the topic or `--retention-ms` says otherwise. There is no authentication or encryption, so keep it on a
+trusted network.
 
 ## Run
 
@@ -18,7 +19,8 @@ rest.
 ## Clusters
 
     rusty-kafka --data-dir /path/to/data --node-id 1 --listen host1:9092 \
-        --cluster 1=host1:9093,2=host2:9093,3=host3:9093
+        --cluster 1=host1:9093,2=host2:9093,3=host3:9093 \
+        --default-replication-factor 3 --min-insync-replicas 2
 
 Start every node like this, with its own `--node-id`, `--listen` and data directory, but the same `--cluster`
 list and the same defaults for topics. Nodes talk to each other on the addresses in the list, in a protocol
@@ -26,14 +28,27 @@ of their own. So they cannot join a cluster of Apache Kafka.
 
 The nodes agree on topics, their settings, who has which partition, and producer ids through Raft. Any node
 accepts any change, as long as a majority is running. A node starts serving clients once it has found a
-majority. What a cluster cannot do yet:
+majority.
 
-- Each partition is on one node only. While that node is down, the partition is unavailable, and **if its
-  disk is lost, so is the data**.
-- Nodes that are down are still listed as brokers, and new topics can be placed on them.
+Partitions are replicated as in Kafka. Each has a leader, and the other nodes copy from it. Those that keep
+up are "in sync". Consumers only see what all nodes in sync have, and producers with `acks=all` only get
+their confirmation then. When the leader fails, another node in sync takes over: after 0.2 to 0.3 seconds
+if it was stopped in an orderly way, or 3 to 4.5 seconds if it was killed. A node that comes back drops
+what the others do not have, copies what it missed, and counts as in sync again. **Both flags default to 1,
+as in Kafka**: without them, new topics are on one node only, and are gone if its disk is lost.
+
+What a cluster cannot do yet:
+
 - Each consumer group belongs to one node, which keeps its offsets. While that node is down, the group
   stands still.
 - Transactions are refused. Idempotent producers work.
+- After a failure, leadership stays where it went. It does not return to the first node of the list, so
+  leaders can gather on a few nodes.
+- Partitions cannot be moved between nodes, and a partition with no node in sync left waits for one,
+  however long that takes (`unclean.leader.election.enable` is not offered).
+- A leader whose disk fails refuses requests, but does not hand over until it is stopped.
+- As in Kafka, a confirmed record is in the memory of all nodes in sync, not necessarily on their disks. A
+  power cut that hits all of them together, or within a few seconds, can lose it.
 - Nodes cannot be added or removed: the list must stay as it was when the cluster was created. A node that
   has lost its data directory must not be started again with an empty one, since it may have voted before.
 - The data directory of a single node cannot be turned into one of a cluster, or the reverse.
@@ -48,14 +63,14 @@ majority. What a cluster cannot do yet:
 | 2 | Consumer groups and offsets | built |
 | | Retention and compaction | built |
 | 3 | Transactions | built |
-| 4 | Replication and Raft-based metadata | in progress: a cluster shares its metadata through Raft; partitions, groups and transactions are not replicated yet |
+| 4 | Replication and Raft-based metadata | in progress: metadata is shared through Raft and partitions are replicated; groups and transactions are not yet |
 
 Connect, Streams, MirrorMaker and tiered storage are out of scope.
 
 ## Differences from Kafka
 
 - These topic settings work as in Kafka: `cleanup.policy`, `retention.ms`, `retention.bytes`, `segment.ms`,
-  `segment.bytes`, `max.message.bytes`, `delete.retention.ms`, `min.cleanable.dirty.ratio`,
+  `segment.bytes`, `max.message.bytes`, `min.insync.replicas`, `delete.retention.ms`, `min.cleanable.dirty.ratio`,
   `min.compaction.lag.ms` and `max.compaction.lag.ms`. All others are refused, not ignored. So are changes
   to settings of the broker, which are command line flags here.
 - Records cannot be deleted on request (`kafka-delete-records`).
@@ -84,7 +99,12 @@ Connect, Streams, MirrorMaker and tiered storage are out of scope.
     cargo build --release
     harness/conformance.py           # same cases against both brokers, results compared
     harness/conformance.py --target rusty-cluster   # three nodes, without the transaction cases
+    harness/failover.py              # kills leading nodes while a producer writes, then looks for lost records
     harness/bench.py                 # throughput, latency, memory, CPU
+
+`tests/replication.rs` plays random histories of three nodes with crashes, power cuts and delayed messages,
+and checks that nothing confirmed changes or gets lost. `SEEDS=12000 cargo test --test replication` plays
+more of them than the usual 240; `FIRST_SEED` repeats a particular one.
 
 The harness needs Java, Docker and Python 3. The conformance cases drive the brokers from outside with
 Kafka's own command line tools, with kcat, which uses librdkafka, and with `harness/Txn.java`, which runs

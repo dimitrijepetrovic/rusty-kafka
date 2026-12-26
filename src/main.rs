@@ -45,6 +45,12 @@ struct Args {
     /// Partitions for topics created without a count
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..))]
     num_partitions: i32,
+    /// Nodes that keep a copy of each partition, for topics created without a number
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..))]
+    default_replication_factor: u16,
+    /// Copies that acks=all needs, counting only nodes that keep up, unless a topic says otherwise
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..))]
+    min_insync_replicas: i32,
     /// Create topics when clients first mention them
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     auto_create_topics: bool,
@@ -113,9 +119,11 @@ async fn main() -> anyhow::Result<()> {
 
     let defaults = Defaults {
         partitions: args.num_partitions,
+        replication: args.default_replication_factor.into(),
         settings: TopicSettings {
             segment_bytes: args.segment_bytes,
             max_message_bytes: args.max_message_bytes,
+            min_insync_replicas: args.min_insync_replicas,
             retention_ms: args.retention_ms,
             retention_bytes: args.retention_bytes,
             ..TopicSettings::default()
@@ -168,6 +176,8 @@ async fn main() -> anyhow::Result<()> {
         () = &mut stop => Ok(()),
         e = failure(&mut cluster) => Err(e),
     };
+    // Others can take over at once instead of waiting until this node is missed.
+    broker.catalog.leave().await;
     block_in_place(|| {
         broker.catalog.sync();
         broker.groups.sync();

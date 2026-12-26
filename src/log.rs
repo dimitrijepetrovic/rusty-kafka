@@ -28,16 +28,21 @@
 //! of what to skip. All that is rebuilt at startup too, from data and markers.
 //! Compaction does the skipping for good, so below where it has been nothing is
 //! aborted, and markers there are of no more use.
+//!
+//! In a cluster, only the leader of a partition takes batches from clients. The
+//! others copy them as they are, offsets and gaps included. See [`crate::replica`].
+//! Where each leader's epoch starts is rebuilt from the batches too, except for the
+//! part that has gaps, for which `compaction.json` lists it.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IoSlice, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread::JoinHandle;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, bail, ensure};
 use bytes::Bytes;
@@ -51,7 +56,10 @@ use crate::batch::{self, BatchHeader, HEADER_LEN};
 use crate::catalog::replace_file;
 use crate::compact::{self, Aborted, MAX_KEYS, Newest, Rules, Source, Stopped};
 use crate::config::TopicSettings;
+use crate::metadata::Placement;
 use crate::pool::Pool;
+use crate::raft::NodeId;
+use crate::replica::{EpochStart, Epochs, Leading, Role};
 
 /// Bytes of log per index entry. At 24 bytes each, that is about 1.5 MiB of
 /// memory per GiB of log. Lookups scan at most this much, plus one batch.
@@ -64,8 +72,6 @@ static READ_BUFFERS: Pool = Pool::new(64 * 1024 * 1024);
 const RETRY_WINDOW: usize = 5;
 /// Forget producers idle for this long (Kafka's `producer.id.expiration.ms`).
 const PRODUCER_EXPIRY_MS: i64 = 86_400_000;
-/// Single-node: leadership never moves, so the epoch never changes.
-pub const LEADER_EPOCH: i32 = 0;
 const COMPACTION_FILE: &str = "compaction.json";
 /// How long to leave a log alone after compacting it has failed.
 const COMPACTION_RETRY_MS: i64 = 600_000;
@@ -85,12 +91,15 @@ impl From<&TopicSettings> for Limits {
 }
 
 /// How far compaction has come.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Compaction {
     /// Below this, every key occurs only once.
     clean_until: i64,
     /// Offsets may be missing below this.
     gaps_until: i64,
+    /// The epochs that start below `gaps_until`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    epochs: Vec<EpochStart>,
 }
 
 struct IndexEntry {
@@ -315,6 +324,10 @@ pub struct Log {
     next_offset: i64,
     producers: Producers,
     compaction: Compaction,
+    epochs: Epochs,
+    role: Role,
+    /// All below is confirmed. Does not count if there is no cluster.
+    high_watermark: i64,
     /// Background fsync of the most recently finished segment.
     syncing: Option<JoinHandle<io::Result<()>>>,
     /// Set after an I/O error that leaves the file in an unknown state.
@@ -388,24 +401,20 @@ impl Log {
     pub fn create(dir: &Path, limits: Limits) -> anyhow::Result<Self> {
         fs::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
         let first = Segment::create(dir, 0)?;
-        Ok(Self::with(dir, limits, vec![first], 0, Producers::default(), Compaction::default()))
+        Ok(Self::with(dir, limits, vec![first], 0))
     }
 
-    fn with(
-        dir: &Path,
-        limits: Limits,
-        segments: Vec<Segment>,
-        next_offset: i64,
-        producers: Producers,
-        compaction: Compaction,
-    ) -> Self {
+    fn with(dir: &Path, limits: Limits, segments: Vec<Segment>, next_offset: i64) -> Self {
         Self {
             dir: dir.to_owned(),
             limits,
+            high_watermark: segments[0].base_offset,
             segments,
             next_offset,
-            producers,
-            compaction,
+            producers: Producers::default(),
+            compaction: Compaction::default(),
+            epochs: Epochs::default(),
+            role: Role::Alone,
             syncing: None,
             failed: false,
         }
@@ -414,7 +423,7 @@ impl Log {
     /// Opens an existing log, cutting off anything a crash left half-written.
     pub fn open(dir: &Path, limits: Limits) -> anyhow::Result<Self> {
         finish_swaps(dir).with_context(|| format!("recovering {}", dir.display()))?;
-        let mut compaction = match fs::read(dir.join(COMPACTION_FILE)) {
+        let mut compaction: Compaction = match fs::read(dir.join(COMPACTION_FILE)) {
             Ok(json) => serde_json::from_slice(&json)
                 .with_context(|| format!("parsing {COMPACTION_FILE} in {}", dir.display()))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Compaction::default(),
@@ -433,6 +442,7 @@ impl Log {
 
         let mut segments: Vec<Segment> = Vec::new();
         let mut producers = Producers::default();
+        let mut epochs = Epochs::from(compaction.epochs.clone());
         let mut next_offset = found[0].0;
         let count = found.len();
         let mut found = found.into_iter().enumerate();
@@ -448,7 +458,7 @@ impl Log {
             let file = OpenOptions::new().read(true).append(true).open(&path)?;
             let len = file.metadata()?.len();
             let mut segment = Segment::new(path, file, base);
-            scan(&mut segment, len, may_be_torn, compaction, &mut next_offset, &mut producers)?;
+            scan(&mut segment, len, may_be_torn, &compaction, &mut next_offset, &mut producers, &mut epochs)?;
             let torn = segment.size < len;
             if torn {
                 if !may_be_torn {
@@ -472,26 +482,72 @@ impl Log {
                 File::open(dir)?.sync_all()?;
             }
         }
-        if compaction.clean_until > next_offset {
+        if compaction.clean_until > next_offset || compaction.epochs.iter().any(|e| e.1 >= next_offset) {
             // What was cut off will be written anew, and is not clean then.
-            compaction.clean_until = next_offset;
-            save_compaction(dir, compaction)?;
+            compaction.clean_until = compaction.clean_until.min(next_offset);
+            compaction.epochs.retain(|e| e.1 < next_offset);
+            save_compaction(dir, &compaction)?;
         }
-        Ok(Self::with(dir, limits, segments, next_offset, producers, compaction))
+        epochs.cut(next_offset);
+        Ok(Self { producers, compaction, epochs, ..Self::with(dir, limits, segments, next_offset) })
     }
 
     pub fn start_offset(&self) -> i64 {
         self.segments[0].base_offset
     }
 
-    /// The offset the next record will get. Single-node, so also the high watermark.
+    /// The offset the next record will get.
     pub fn end_offset(&self) -> i64 {
         self.next_offset
     }
 
+    /// Everything below this is on all nodes that are in sync. Consumers see no more.
+    pub fn high_watermark(&self) -> i64 {
+        if matches!(self.role, Role::Alone) { self.next_offset } else { self.high_watermark }
+    }
+
     /// Everything below this has been committed or aborted.
     pub fn last_stable_offset(&self) -> i64 {
-        self.producers.open.first().map_or(self.next_offset, |&first| first.max(self.start_offset()))
+        let open = self.producers.open.first().map_or(i64::MAX, |&first| first.max(self.start_offset()));
+        open.min(self.high_watermark())
+    }
+
+    /// The epoch in which this node leads. `None` if it does not.
+    pub fn leads_in(&self) -> Option<i32> {
+        match &self.role {
+            Role::Alone => Some(0),
+            Role::Leader(leading) => Some(leading.epoch),
+            Role::Follower { .. } => None,
+        }
+    }
+
+    /// Where the last epoch up to `epoch` ends.
+    pub fn end_of_epoch(&self, epoch: i32) -> EpochStart {
+        self.epochs.end_of(epoch, self.next_offset)
+    }
+
+    /// The epoch in which the record at `offset` was written.
+    pub fn epoch_at(&self, offset: i64) -> i32 {
+        self.epochs.at(offset)
+    }
+
+    /// Whether the high watermark may still be lower than clients have seen it.
+    pub fn is_catching_up(&self) -> bool {
+        matches!(&self.role, Role::Leader(leading) if self.high_watermark < leading.start)
+    }
+
+    /// Raises the high watermark if the followers have more by now. False if not.
+    fn confirm(&mut self) -> bool {
+        let Role::Leader(leading) = &self.role else { return false };
+        let confirmed = leading.confirmed(self.next_offset);
+        self.raise_high_watermark(confirmed.unwrap_or(0))
+    }
+
+    fn raise_high_watermark(&mut self, to: i64) -> bool {
+        let to = to.min(self.next_offset);
+        let raised = to > self.high_watermark;
+        self.high_watermark = self.high_watermark.max(to);
+        raised
     }
 
     pub fn producers(&self) -> Vec<ProducerInfo> {
@@ -520,12 +576,13 @@ impl Log {
         if self.failed {
             return Err(ResponseError::KafkaStorageError);
         }
+        let epoch = self.leads_in().ok_or(ResponseError::NotLeaderOrFollower)?;
         if header.producer_id >= 0
             && let Sequence::Duplicate(offset) = self.producers.check(header)?
         {
             return Ok(offset);
         }
-        let stored = self.write(records, header).map_err(|e| self.append_failed(e))?;
+        let stored = self.write_next(records, header, epoch).map_err(|e| self.append_failed(e))?;
         self.producers.record(&stored, false);
         Ok(stored.base_offset)
     }
@@ -540,14 +597,23 @@ impl Log {
         if self.failed {
             return Err(ResponseError::KafkaStorageError);
         }
+        let leader_epoch = self.leads_in().ok_or(ResponseError::NotLeaderOrFollower)?;
         let (header, records) = batch::marker(id, epoch, commit, now_ms);
-        let stored = self.write(&records, &header).map_err(|e| self.append_failed(e))?;
+        let stored = self.write_next(&records, &header, leader_epoch).map_err(|e| self.append_failed(e))?;
         self.producers.end(&stored, commit);
         Ok(())
     }
 
-    /// Returns the header as stored. Telling `producers` is up to the caller.
-    fn write(&mut self, records: &[u8], header: &BatchHeader) -> io::Result<BatchHeader> {
+    /// Writes a batch with the next offsets and returns its header as stored.
+    fn write_next(&mut self, records: &[u8], header: &BatchHeader, epoch: i32) -> io::Result<BatchHeader> {
+        let header = BatchHeader { base_offset: self.next_offset, leader_epoch: epoch, ..*header };
+        self.write(records, &header)?;
+        self.confirm();
+        Ok(header)
+    }
+
+    /// Offset and epoch are taken from `header`. Telling `producers` is up to the caller.
+    fn write(&mut self, records: &[u8], header: &BatchHeader) -> io::Result<()> {
         let active = self.active();
         // Without timestamps there is no telling how old a segment is.
         let old = active.first_timestamp >= 0
@@ -556,11 +622,10 @@ impl Log {
         if active.size > 0 && (full || old) {
             self.roll(header.max_timestamp)?;
         }
-        let header = BatchHeader { base_offset: self.next_offset, ..*header };
         let mut prefix = [0; 16];
         prefix[..8].copy_from_slice(&header.base_offset.to_be_bytes());
         prefix[8..12].copy_from_slice(&records[8..12]);
-        prefix[12..].copy_from_slice(&LEADER_EPOCH.to_be_bytes());
+        prefix[12..].copy_from_slice(&header.leader_epoch.to_be_bytes());
 
         let active = self.segments.last_mut().expect("never empty");
         if let Err(e) = append_all(&active.file, &prefix, &records[prefix.len()..]) {
@@ -571,9 +636,10 @@ impl Log {
             }
             return Err(e);
         }
-        active.push(&header);
+        active.push(header);
+        self.epochs.note(header.leader_epoch, header.base_offset);
         self.next_offset = header.last_offset() + 1;
-        Ok(header)
+        Ok(())
     }
 
     fn active(&self) -> &Segment {
@@ -608,16 +674,20 @@ impl Log {
         self.active().file.sync_data()
     }
 
-    /// With `committed`, only up to the last stable offset. Also returns aborted
-    /// transactions that may overlap with what the plan finds.
-    fn plan_read(&self, offset: i64, committed: bool) -> Result<Option<Planned>, ResponseError> {
+    /// Also returns aborted transactions that may overlap with what the plan finds, if
+    /// only committed data counts.
+    fn plan_read(&self, offset: i64, view: View) -> Result<Option<Planned>, ResponseError> {
         if self.failed {
             return Err(ResponseError::KafkaStorageError);
         }
         if offset < self.start_offset() || offset > self.next_offset {
             return Err(ResponseError::OffsetOutOfRange);
         }
-        let until = if committed { self.last_stable_offset() } else { self.next_offset };
+        let until = match view {
+            View::Everything => self.next_offset,
+            View::Confirmed => self.high_watermark(),
+            View::Committed => self.last_stable_offset(),
+        };
         if offset >= until {
             return Ok(None);
         }
@@ -630,11 +700,13 @@ impl Log {
         let entry = segment.index.partition_point(|e| e.offset <= offset).saturating_sub(1);
         let mut plan = segment.read_from(segment.index.get(entry), offset);
         let mut aborted = Vec::new();
-        if committed {
+        if until < self.next_offset {
             plan.until = until;
             if let Some(beyond) = segment.index.get(segment.index.partition_point(|e| e.offset < until)) {
                 plan.end = beyond.pos;
             }
+        }
+        if view == View::Committed {
             let ended = self.producers.aborted.partition_point(|a| a.marker < offset);
             let candidates = self.producers.aborted.range(ended..);
             aborted.extend(candidates.filter(|a| a.first_offset <= segment.last_offset));
@@ -670,6 +742,10 @@ impl Log {
             if segment.size == 0 && count + 1 == self.segments.len() {
                 break;
             }
+            // What is not confirmed may have to be cut off, but not to be missing.
+            if segment.last_offset >= self.high_watermark() {
+                break;
+            }
             let too_much = excess > 0 && excess >= segment.size;
             if !too_much && (retention_ms < 0 || now_ms - segment.age_from()? <= retention_ms) {
                 break;
@@ -680,6 +756,10 @@ impl Log {
         if count == self.segments.len() {
             // The next offset lives on in the name of the new segment.
             self.roll(now_ms)?;
+        }
+        if count > 0 && self.epochs != Epochs::default() {
+            // The batches that tell where they start are about to go.
+            self.allow_gaps(self.segments[count].base_offset, &[])?;
         }
         let expired = self.segments.drain(..count).collect();
         self.producers.prune_aborted(self.start_offset());
@@ -716,10 +796,113 @@ impl Log {
             .iter()
             .map(|s| Source { base_offset: s.base_offset, path: s.path.clone(), size: s.size })
             .collect();
-        let last_batches =
-            self.producers.known.iter().filter_map(|(id, p)| Some((*id, p.recent.back()?.2))).collect();
         let aborted = Aborted::new(self.producers.aborted.iter());
-        Some(Plan { sources, from, to, last_batches, aborted, segment_bytes: self.limits.segment_bytes })
+        Some(Plan { sources, from, to, aborted, segment_bytes: self.limits.segment_bytes })
+    }
+
+    /// Must happen before offsets below `until` can be missing. `epochs` are some that
+    /// the log is about to get, but maybe without their first batches.
+    fn allow_gaps(&mut self, until: i64, epochs: &[EpochStart]) -> io::Result<()> {
+        let mut all = self.epochs.clone();
+        epochs.iter().for_each(|(epoch, start)| all.note(*epoch, *start));
+        let gaps_until = self.compaction.gaps_until.max(until);
+        let compaction = Compaction {
+            clean_until: self.compaction.clean_until,
+            gaps_until,
+            epochs: all.between(0, gaps_until),
+        };
+        if compaction != self.compaction {
+            save_compaction(&self.dir, &compaction)?;
+            self.compaction = compaction;
+        }
+        self.epochs = all;
+        Ok(())
+    }
+
+    /// Stores batches from the leader as they are, up to offset `next`.
+    fn copy(&mut self, batches: &[(BatchHeader, Bytes)], next: i64) -> anyhow::Result<()> {
+        for (header, batch) in batches {
+            let gap =
+                header.base_offset > self.next_offset && header.base_offset <= self.compaction.gaps_until;
+            ensure!(
+                header.base_offset == self.next_offset || gap,
+                "got offset {} instead of {}",
+                header.base_offset,
+                self.next_offset
+            );
+            self.write(batch, header)?;
+            match header.commits(batch) {
+                Some(commit) => self.producers.end(header, commit),
+                None if header.is_control() => {}
+                None => self.producers.record(header, false),
+            }
+        }
+        if next > self.next_offset {
+            ensure!(next <= self.compaction.gaps_until, "nothing between {} and {next}", self.next_offset);
+            // Only the name of a segment can keep an offset without a batch.
+            self.next_offset = next;
+            let now = self.active().max_timestamp;
+            self.roll(now)?;
+        }
+        Ok(())
+    }
+
+    /// Removes all batches that reach to `offset` or beyond. The caller sees to it that
+    /// nothing else touches the files.
+    fn truncate(&mut self, offset: i64) -> anyhow::Result<()> {
+        self.finish_sync()?;
+        // Newest first: a crash in between must not leave a gap.
+        while self.segments.len() > 1 && self.active().base_offset >= offset {
+            let segment = self.segments.pop().expect("more than one");
+            fs::remove_file(&segment.path)?;
+        }
+        let last = self.active();
+        let entry = last.index.partition_point(|e| e.offset <= offset).saturating_sub(1);
+        // The batch of the entry may reach beyond `offset`, but the one before cannot.
+        let mut plan = last.read_from(last.index.get(entry), offset);
+        while plan.pos < plan.end {
+            let header = BatchHeader::parse(&plan.read_at(plan.pos, HEADER_LEN)?).context("not a batch")?;
+            if header.last_offset() >= offset {
+                break;
+            }
+            plan.pos += header.size as u64;
+        }
+        last.file.set_len(plan.pos)?;
+        last.file.sync_all()?;
+        File::open(&self.dir)?.sync_all()?;
+        // Producers and transactions have to be as they were at that point.
+        let mut log = Self::open(&self.dir, self.limits)?;
+        log.high_watermark = self.high_watermark.clamp(log.start_offset(), log.next_offset);
+        std::mem::swap(&mut log.role, &mut self.role);
+        *self = log;
+        Ok(())
+    }
+
+    /// Drops everything and goes on at `offset`. `epochs` are those that start before.
+    fn restart(&mut self, offset: i64, epochs: Vec<EpochStart>) -> anyhow::Result<()> {
+        self.finish_sync()?;
+        // After a crash at any point there is a sound log, if only a shorter one.
+        while self.segments.len() > 1 {
+            let segment = self.segments.pop().expect("more than one");
+            fs::remove_file(&segment.path)?;
+        }
+        let old = self.active();
+        old.file.set_len(0)?;
+        old.file.sync_all()?;
+        let path = segment_path(&self.dir, offset);
+        fs::rename(&old.path, &path)?;
+        File::open(&self.dir)?.sync_all()?;
+        let compaction = Compaction { clean_until: 0, gaps_until: offset, epochs: epochs.clone() };
+        save_compaction(&self.dir, &compaction)?;
+        let file = OpenOptions::new().read(true).append(true).open(&path)?;
+        let segment = Segment::new(path, file, offset);
+        *self = Self {
+            compaction,
+            epochs: epochs.into(),
+            role: std::mem::replace(&mut self.role, Role::Alone),
+            ..Self::with(&self.dir, self.limits, vec![segment], offset)
+        };
+        Ok(())
     }
 
     /// Puts `new` in the place of the segments from its first offset to `end`.
@@ -730,6 +913,17 @@ impl Log {
     }
 }
 
+/// How much of a log a reader gets to see.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    /// For followers.
+    Everything,
+    /// Up to the high watermark.
+    Confirmed,
+    /// Up to the last stable offset.
+    Committed,
+}
+
 type Planned = (ReadPlan, Vec<AbortedTransaction>);
 
 struct Plan {
@@ -738,13 +932,12 @@ struct Plan {
     from: i64,
     /// Where the segments that must be left alone begin.
     to: i64,
-    last_batches: HashMap<i64, i64>,
     aborted: Aborted,
     segment_bytes: u64,
 }
 
-fn save_compaction(dir: &Path, compaction: Compaction) -> io::Result<()> {
-    replace_file(dir, COMPACTION_FILE, &serde_json::to_vec(&compaction)?).map(drop)
+fn save_compaction(dir: &Path, compaction: &Compaction) -> io::Result<()> {
+    replace_file(dir, COMPACTION_FILE, &serde_json::to_vec(compaction)?).map(drop)
 }
 
 fn swap_path(dir: &Path, base_offset: i64, end: i64) -> PathBuf {
@@ -794,9 +987,10 @@ fn scan(
     segment: &mut Segment,
     len: u64,
     verify: bool,
-    compaction: Compaction,
+    compaction: &Compaction,
     next_offset: &mut i64,
     producers: &mut Producers,
+    epochs: &mut Epochs,
 ) -> io::Result<()> {
     let file = Arc::clone(&segment.file);
     let mut reader = io::BufReader::with_capacity(1 << 20, &*file);
@@ -824,6 +1018,7 @@ fn scan(
             reader.seek_relative((header.size - HEADER_LEN) as i64)?;
         }
         segment.push(&header);
+        epochs.note(header.leader_epoch, header.base_offset);
         if header.is_control() {
             if let Some(commit) = commits {
                 producers.end(&header, commit);
@@ -853,11 +1048,31 @@ fn append_all(mut file: &File, a: &[u8], b: &[u8]) -> io::Result<()> {
 /// A log shared between connections, with a way to wait for new records.
 pub struct Partition {
     log: Mutex<Log>,
-    waiters: Mutex<Vec<Weak<Notify>>>,
+    /// They wait for something new at the end.
+    followers: Waiters,
+    /// They wait for more to be confirmed, or for news about who leads.
+    clients: Waiters,
     /// Held while finished segments are being removed or replaced.
     upkeep: Mutex<Upkeep>,
-    /// Makes compaction give up.
-    stop: AtomicBool,
+    /// Compaction gives up while this is not 0.
+    stop: AtomicU32,
+}
+
+#[derive(Default)]
+struct Waiters(Mutex<Vec<Weak<Notify>>>);
+
+impl Waiters {
+    fn wake(&self) {
+        let waiters = std::mem::take(&mut *self.0.lock().expect("waiters lock"));
+        waiters.iter().filter_map(Weak::upgrade).for_each(|w| w.notify_one());
+    }
+
+    fn add(&self, waiter: &Arc<Notify>) {
+        let mut waiters = self.0.lock().expect("waiters lock");
+        // Idle partitions would otherwise collect every poll that timed out.
+        waiters.retain(|w| w.strong_count() > 0);
+        waiters.push(Arc::downgrade(waiter));
+    }
 }
 
 #[derive(Default)]
@@ -865,10 +1080,49 @@ struct Upkeep {
     no_compaction_before: i64,
 }
 
+/// What became of a produced batch.
+#[derive(Debug, Clone, Copy)]
+pub struct Appended {
+    pub base_offset: i64,
+    pub end_offset: i64,
+    /// The epoch of the leader that took it.
+    pub epoch: i32,
+}
+
+/// How far a follower has come.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Position {
+    /// Where its log ends.
+    pub offset: i64,
+    /// Epoch of its last batch.
+    pub last_epoch: i32,
+    pub high_watermark: i64,
+}
+
+/// What the leader has to say to that.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Answer {
+    Records {
+        high_watermark: i64,
+        /// Where to go on. Beyond the last batch if compaction has removed what was there.
+        next: i64,
+        /// Offsets may be missing below this. 0 if none are.
+        gaps_until: i64,
+        /// Those that the follower would not find out about because of the gaps.
+        epochs: Vec<EpochStart>,
+        #[serde(skip)]
+        records: Bytes,
+    },
+    /// In the leader's log, the follower's last epoch or the one before it ends here.
+    Diverged { epoch: i32, end: i64 },
+    /// What comes next has been deleted. The log now starts here.
+    TooOld { start: i64, epochs: Vec<EpochStart> },
+}
+
 pub struct Fetched {
     pub records: Bytes,
     pub start_offset: i64,
-    pub end_offset: i64,
+    pub high_watermark: i64,
     pub last_stable_offset: i64,
     /// Transactions with data among the records, if only committed data counts.
     pub aborted: Vec<AbortedTransaction>,
@@ -878,9 +1132,10 @@ impl Partition {
     pub fn new(log: Log) -> Self {
         Self {
             log: Mutex::new(log),
-            waiters: Mutex::default(),
+            followers: Waiters::default(),
+            clients: Waiters::default(),
             upkeep: Mutex::default(),
-            stop: AtomicBool::new(false),
+            stop: AtomicU32::new(0),
         }
     }
 
@@ -889,29 +1144,262 @@ impl Partition {
     }
 
     pub fn append(&self, records: &[u8], header: &BatchHeader) -> Result<i64, ResponseError> {
-        let offset = self.log().append(records, header)?;
-        self.wake();
-        Ok(offset)
+        self.append_if(records, header, 1).map(|a| a.base_offset)
+    }
+
+    /// Stores a batch, provided that `min_isr` nodes are in sync if there is a cluster.
+    pub fn append_if(
+        &self,
+        records: &[u8],
+        header: &BatchHeader,
+        min_isr: usize,
+    ) -> Result<Appended, ResponseError> {
+        let (appended, raised) = {
+            let mut log = self.log();
+            let epoch = log.leads_in().ok_or(ResponseError::NotLeaderOrFollower)?;
+            if matches!(&log.role, Role::Leader(leading) if leading.isr_len() < min_isr) {
+                return Err(ResponseError::NotEnoughReplicas);
+            }
+            let confirmed = log.high_watermark();
+            let base_offset = log.append(records, header)?;
+            let end_offset = base_offset + i64::from(header.last_offset_delta) + 1;
+            let raised = log.high_watermark() > confirmed;
+            (Appended { base_offset, end_offset, epoch }, raised)
+        };
+        self.wake(raised);
+        Ok(appended)
+    }
+
+    /// Whether all nodes in sync have what was appended. Fails if this can no longer be
+    /// said, or if fewer than `min_isr` are left.
+    pub fn is_confirmed(&self, appended: &Appended, min_isr: usize) -> Result<bool, ResponseError> {
+        let log = self.log();
+        if log.leads_in() != Some(appended.epoch) {
+            return Err(ResponseError::NotLeaderOrFollower);
+        }
+        if log.high_watermark() < appended.end_offset {
+            return Ok(false);
+        }
+        match &log.role {
+            Role::Leader(leading) if leading.isr_len() < min_isr => {
+                Err(ResponseError::NotEnoughReplicasAfterAppend)
+            }
+            _ => Ok(true),
+        }
     }
 
     /// Ends the producer's transaction in this partition.
     pub fn append_marker(&self, id: i64, epoch: i16, commit: bool, now_ms: i64) -> Result<(), ResponseError> {
-        self.log().append_marker(id, epoch, commit, now_ms)?;
-        self.wake();
+        let raised = {
+            let mut log = self.log();
+            let confirmed = log.high_watermark();
+            log.append_marker(id, epoch, commit, now_ms)?;
+            log.high_watermark() > confirmed
+        };
+        self.wake(raised);
         Ok(())
     }
 
-    fn wake(&self) {
-        let waiters = std::mem::take(&mut *self.waiters.lock().expect("waiters lock"));
-        waiters.iter().filter_map(Weak::upgrade).for_each(|w| w.notify_one());
+    /// Tells those who wait that there is something new and, if `raised`, that more
+    /// is confirmed.
+    fn wake(&self, raised: bool) {
+        self.followers.wake();
+        if raised {
+            self.clients.wake();
+        }
     }
 
     /// Notifies `waiter` once, at the next append.
     pub fn notify_on_append(&self, waiter: &Arc<Notify>) {
-        let mut waiters = self.waiters.lock().expect("waiters lock");
-        // Idle partitions would otherwise collect every poll that timed out.
-        waiters.retain(|w| w.strong_count() > 0);
-        waiters.push(Arc::downgrade(waiter));
+        self.followers.add(waiter);
+    }
+
+    /// Notifies `waiter` once, when more is confirmed or somebody else leads.
+    pub fn notify_on_change(&self, waiter: &Arc<Notify>) {
+        self.clients.add(waiter);
+    }
+
+    /// Makes this node the leader or a follower, as the cluster has agreed.
+    pub fn assign(&self, me: NodeId, placement: &Placement, now: Instant) {
+        {
+            let mut log = self.log();
+            let end = log.next_offset;
+            match &mut log.role {
+                Role::Leader(leading) if placement.leader == Some(me) && leading.epoch == placement.epoch => {
+                    leading.update(placement, now);
+                }
+                role if placement.leader == Some(me) => {
+                    *role = Role::Leader(Leading::new(me, placement, end, now));
+                }
+                role => *role = Role::Follower { epoch: placement.epoch },
+            }
+            log.confirm();
+        }
+        self.wake(true);
+    }
+
+    /// The partition is gone, or this node may not have a say in it yet.
+    pub fn retire(&self) {
+        self.log().role = Role::Follower { epoch: -1 };
+        self.wake(true);
+    }
+
+    /// What to ask the leader of `epoch` for. `None` if this node does not follow it.
+    pub fn position(&self, epoch: i32) -> Option<Position> {
+        let log = self.log();
+        let follows = matches!(log.role, Role::Follower { epoch: e } if e == epoch) && !log.failed;
+        follows.then(|| Position {
+            offset: log.next_offset,
+            last_epoch: log.epochs.last(),
+            high_watermark: log.high_watermark,
+        })
+    }
+
+    /// Answers a follower. `None` if there is no news, or if the two do not agree on
+    /// `epoch` and `version` yet. `version` must be from the same metadata by which the
+    /// caller has checked who is asking.
+    pub fn serve(
+        &self,
+        node: NodeId,
+        (epoch, version): (i32, i32),
+        at: Position,
+        max_bytes: usize,
+        at_least_one: bool,
+        now: Instant,
+    ) -> Result<Option<Answer>, ResponseError> {
+        let (plan, raised, high_watermark, end, gaps_until, mut epochs) = {
+            let mut guard = self.log();
+            let log = &mut *guard;
+            let (found, epoch_end) = log.end_of_epoch(at.last_epoch);
+            let (start, end) = (log.start_offset(), log.next_offset);
+            let Role::Leader(leading) = &mut log.role else { return Ok(None) };
+            if (leading.epoch, leading.version) != (epoch, version) {
+                return Ok(None);
+            }
+            if at.offset < start {
+                return Ok(Some(Answer::TooOld { start, epochs: log.epochs.between(0, start) }));
+            }
+            if found != at.last_epoch || at.offset > epoch_end {
+                return Ok(Some(Answer::Diverged { epoch: found, end: epoch_end }));
+            }
+            leading.asked(node, at.offset, end, now);
+            let raised = log.confirm();
+            let plan = log.plan_read(at.offset, View::Everything);
+            let gaps_until = Some(log.compaction.gaps_until).filter(|until| at.offset < *until);
+            let epochs = gaps_until.map(|_| log.epochs.between(at.last_epoch, end));
+            (plan, raised, log.high_watermark, end, gaps_until.unwrap_or(0), epochs.unwrap_or_default())
+        };
+        if raised {
+            self.clients.wake();
+        }
+        let (records, next) = match plan? {
+            Some((plan, _)) => {
+                let records = plan.read(max_bytes, at_least_one).map_err(storage_error)?;
+                let last = headers(&records).last().map(|(_, header)| header.last_offset() + 1);
+                (records, last.unwrap_or(at.offset))
+            }
+            None => (Bytes::new(), end),
+        };
+        if next == at.offset && high_watermark.min(next) <= at.high_watermark {
+            return Ok(None);
+        }
+        epochs.retain(|e| e.1 < next);
+        let gaps_until = gaps_until.min(next);
+        Ok(Some(Answer::Records { high_watermark, next, gaps_until, epochs, records }))
+    }
+
+    /// Does what the leader of `epoch` has answered when this node was at `at`. Changes
+    /// nothing if it does not follow this leader any more.
+    pub fn follow(&self, epoch: i32, at: Position, answer: Answer) -> anyhow::Result<()> {
+        let mut batches = Vec::new();
+        let _upkeep = if let Answer::Records { records, .. } = &answer {
+            let mut size = 0;
+            for (pos, header) in headers(records) {
+                size = pos + header.size;
+                ensure!(size <= records.len(), "the last batch is incomplete");
+                let batch = records.slice(pos..size);
+                ensure!(header.crc_matches(&batch), "the batch at offset {} is damaged", header.base_offset);
+                batches.push((header, batch));
+            }
+            ensure!(size == records.len(), "there is something other than batches");
+            None
+        } else {
+            // Compaction works on files that are about to change.
+            self.stop.fetch_add(1, Ordering::Relaxed);
+            let upkeep = self.upkeep();
+            self.stop.fetch_sub(1, Ordering::Relaxed);
+            Some(upkeep)
+        };
+        let mut log = self.log();
+        let follows = matches!(log.role, Role::Follower { epoch: e } if e == epoch);
+        if !follows || log.failed || log.next_offset != at.offset || log.epochs.last() != at.last_epoch {
+            return Ok(());
+        }
+        let result = match answer {
+            Answer::Records { high_watermark, next, gaps_until, epochs, .. } => {
+                if gaps_until > at.offset {
+                    log.allow_gaps(gaps_until, &epochs)?;
+                }
+                let result = log.copy(&batches, next);
+                log.raise_high_watermark(high_watermark);
+                let end = log.next_offset;
+                if log.epochs.cut(end) {
+                    // Something failed before their first batches arrived.
+                    log.allow_gaps(0, &[])?;
+                }
+                return result;
+            }
+            Answer::Diverged { epoch, end } => {
+                let offset = end.min(log.end_of_epoch(epoch).1);
+                ensure!(offset < at.offset, "the leader has the same up to {offset}, but says otherwise");
+                warn!(
+                    "{}: dropping offsets {offset} to {}, which the leader does not have",
+                    log.dir.display(),
+                    at.offset
+                );
+                if offset > log.start_offset() {
+                    log.truncate(offset)
+                } else {
+                    let epochs = log.epochs.between(0, offset);
+                    log.restart(offset, epochs)
+                }
+            }
+            Answer::TooOld { start, epochs } => {
+                ensure!(start > at.offset, "the leader starts at {start}, which is not too late");
+                info!("{}: starting again at offset {start}", log.dir.display());
+                log.restart(start, epochs)
+            }
+        };
+        if result.is_err() {
+            // The files may not be what `log` thinks they are.
+            log.failed = true;
+        }
+        result
+    }
+
+    /// Whom the leader wants in sync, with epoch and version, if that is a change.
+    pub fn wanted_isr(&self, lag: Duration, now: Instant) -> Option<(i32, i32, Vec<NodeId>)> {
+        let mut log = self.log();
+        let (high_watermark, end) = (log.high_watermark, log.next_offset);
+        let Role::Leader(leading) = &mut log.role else { return None };
+        let isr = leading.wish(high_watermark, end, lag, now)?;
+        Some((leading.epoch, leading.version, isr))
+    }
+
+    /// What the leader wanted in `version` has been decided on.
+    pub fn isr_settled(&self, epoch: i32, version: i32) {
+        let raised = {
+            let mut log = self.log();
+            if let Role::Leader(leading) = &mut log.role
+                && leading.epoch == epoch
+            {
+                leading.settled(version);
+            }
+            log.confirm()
+        };
+        if raised {
+            self.clients.wake();
+        }
     }
 
     /// With `committed`, stops at the first record that may still be aborted.
@@ -922,10 +1410,11 @@ impl Partition {
         at_least_one: bool,
         committed: bool,
     ) -> Result<Fetched, ResponseError> {
-        let (plan, start_offset, end_offset, last_stable_offset) = {
+        let (plan, start_offset, high_watermark, last_stable_offset) = {
             let log = self.log();
-            let plan = log.plan_read(offset, committed)?;
-            (plan, log.start_offset(), log.end_offset(), log.last_stable_offset())
+            log.leads_in().ok_or(ResponseError::NotLeaderOrFollower)?;
+            let plan = log.plan_read(offset, if committed { View::Committed } else { View::Confirmed })?;
+            (plan, log.start_offset(), log.high_watermark(), log.last_stable_offset())
         };
         let (mut records, mut aborted) = (Bytes::new(), Vec::new());
         if let Some((plan, candidates)) = plan {
@@ -933,19 +1422,18 @@ impl Partition {
             aborted = candidates;
         }
         if !aborted.is_empty() {
-            let (mut pos, mut last) = (0, -1);
-            while let Some(b) = records.get(pos..).and_then(BatchHeader::parse) {
-                last = b.last_offset();
-                pos += b.size;
-            }
+            let last = headers(&records).last().map_or(-1, |(_, header)| header.last_offset());
             aborted.retain(|a| a.first_offset <= last);
         }
-        Ok(Fetched { records, start_offset, end_offset, last_stable_offset, aborted })
+        Ok(Fetched { records, start_offset, high_watermark, last_stable_offset, aborted })
     }
 
     /// Offset and timestamp of the first record at or after `timestamp`.
     pub fn offset_for_time(&self, timestamp: i64) -> Result<Option<(i64, i64)>, ResponseError> {
-        let plans = self.log().plan_time_lookup(timestamp);
+        let (plans, high_watermark) = {
+            let log = self.log();
+            (log.plan_time_lookup(timestamp), log.high_watermark())
+        };
         for mut plan in plans {
             // The index entry covers several batches; step through them.
             while plan.pos < plan.end {
@@ -957,7 +1445,7 @@ impl Partition {
                         .map_err(|_| ResponseError::CorruptMessage)?
                         .records;
                     if let Some(r) = records.iter().find(|r| r.timestamp >= timestamp) {
-                        return Ok(Some((r.offset, r.timestamp)));
+                        return Ok(Some((r.offset, r.timestamp)).filter(|found| found.0 < high_watermark));
                     }
                 }
                 plan.pos += header.size as u64;
@@ -982,7 +1470,7 @@ impl Partition {
 
     /// Makes work in the background end soon.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.fetch_add(1, Ordering::Relaxed);
     }
 
     /// As `stop`, but returns only once nothing touches the files any more.
@@ -999,7 +1487,7 @@ impl Partition {
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
             Err(TryLockError::WouldBlock) => return Ok(0),
         };
-        if !settings.delete || self.stop.load(Ordering::Relaxed) {
+        if !settings.delete || self.stop.load(Ordering::Relaxed) > 0 {
             return Ok(0);
         }
         let expired = self.log().expire(settings.retention_ms, settings.retention_bytes, now_ms)?;
@@ -1025,9 +1513,9 @@ impl Partition {
 
     /// The caller holds `upkeep`.
     fn compact_with(&self, settings: &TopicSettings, now_ms: i64, max_keys: usize) -> anyhow::Result<()> {
-        let (dir, before) = {
+        let (dir, clean_until) = {
             let log = self.log();
-            (log.dir.clone(), log.compaction)
+            (log.dir.clone(), log.compaction.clean_until)
         };
         let Some(plan) = self.log().plan_compaction(settings, now_ms) else { return Ok(()) };
         let newest = Newest::find(&plan.sources, plan.from, plan.to, &plan.aborted, max_keys, &self.stop)?;
@@ -1035,14 +1523,11 @@ impl Partition {
             newest: &newest,
             now_ms,
             delete_retention_ms: settings.delete_retention_ms,
-            last_batches: &plan.last_batches,
             aborted: &plan.aborted,
-            clean_until: before.clean_until,
+            clean_until,
         };
         // Must be on disk before the first gap is.
-        let during = Compaction { gaps_until: before.gaps_until.max(plan.to), ..before };
-        save_compaction(&dir, during)?;
-        self.log().compaction = during;
+        self.log().allow_gaps(plan.to, &[])?;
 
         let count = plan.sources.partition_point(|s| s.base_offset < newest.end);
         let sources = &plan.sources[..count];
@@ -1062,14 +1547,15 @@ impl Partition {
             self.compact_group(&dir, &sources[from..to], end, &rules)?;
             from = to;
         }
-        let after = Compaction { clean_until: newest.end, ..during };
-        save_compaction(&dir, after)?;
         {
+            // A follower may have allowed more gaps meanwhile.
             let mut log = self.log();
+            let after = Compaction { clean_until: newest.end, ..log.compaction.clone() };
+            save_compaction(&dir, &after)?;
             log.compaction = after;
             // The next pass may remove their markers. Without those, a consumer
             // would skip everything the producer has written since.
-            log.producers.prune_aborted(after.clean_until);
+            log.producers.prune_aborted(newest.end);
         }
         let old: u64 = sources.iter().map(|s| s.size).sum();
         let log = self.log();
@@ -1095,7 +1581,7 @@ impl Partition {
             let newest = fs::metadata(&sources[sources.len() - 1].path)?.modified()?;
             file.set_modified(newest)?;
             file.sync_all()?;
-            if self.stop.load(Ordering::Relaxed) {
+            if self.stop.load(Ordering::Relaxed) > 0 {
                 return Err(Stopped.into());
             }
             let swap = swap_path(dir, base_offset, end);
@@ -1114,6 +1600,16 @@ impl Partition {
         }
         result
     }
+}
+
+/// The batches in `records` with their positions. The last one may be incomplete.
+fn headers(records: &[u8]) -> impl Iterator<Item = (usize, BatchHeader)> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        let header = BatchHeader::parse(records.get(pos..)?)?;
+        pos += header.size;
+        Some((pos - header.size, header))
+    })
 }
 
 fn storage_error(e: io::Error) -> ResponseError {
@@ -1325,6 +1821,175 @@ mod tests {
         let p = Partition::new(Log::create(&tmp.path().join("0"), limits(1 << 20)).unwrap());
         append(&p, &batch(&["a"], 1, Some((7, 0, i32::MAX)))).unwrap();
         assert_eq!(append(&p, &batch(&["b"], 1, Some((7, 0, 0)))).unwrap(), 1);
+    }
+
+    fn led_by(leader: NodeId, epoch: i32) -> Placement {
+        Placement { replicas: vec![1, 2], isr: vec![1, 2], leader: Some(leader), epoch, version: 0 }
+    }
+
+    /// Lets node 2 ask node 1 until there is no more news.
+    fn catch_up(leader: &Partition, follower: &Partition, epoch: i32) {
+        for _ in 0..100 {
+            let at = follower.position(epoch).unwrap();
+            let Some(answer) = leader.serve(2, (epoch, 0), at, 1, true, Instant::now()).unwrap() else {
+                return;
+            };
+            follower.follow(epoch, at, answer).unwrap();
+        }
+        panic!("there is no end to it");
+    }
+
+    #[test]
+    fn a_follower_drops_what_the_leader_does_not_have() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let one = Partition::new(Log::create(&a.path().join("t"), limits(200)).unwrap());
+        let two = Partition::new(Log::create(&b.path().join("t"), limits(200)).unwrap());
+        let assign = |leader, epoch| {
+            one.assign(1, &led_by(leader, epoch), Instant::now());
+            two.assign(2, &led_by(leader, epoch), Instant::now());
+        };
+        let read = |p: &Partition| {
+            let mut all = Vec::new();
+            while let Some((plan, _)) = p.log().plan_read(all.len() as i64, View::Everything).unwrap() {
+                all.extend(values(plan.read(1, true).unwrap()));
+            }
+            all.into_iter().map(|(_, value)| value).collect::<Vec<_>>()
+        };
+        assign(1, 0);
+        for value in ["a", "b", "c", "d", "e"] {
+            append(&one, &batch(&[value], 0, None)).unwrap();
+        }
+        assert_eq!(one.log().high_watermark(), 0, "the follower has nothing yet");
+        catch_up(&one, &two, 0);
+        assert_eq!((one.log().high_watermark(), two.log().high_watermark()), (5, 5));
+
+        // Each goes on alone, and the younger epoch counts.
+        assign(2, 1);
+        for value in ["x", "y", "z", "z", "z"] {
+            append(&two, &batch(&[value], 0, None)).unwrap();
+        }
+        assert_eq!(append(&one, &batch(&["no"], 0, None)), Err(ResponseError::NotLeaderOrFollower));
+        assign(1, 2);
+        append(&one, &batch(&["f"], 0, None)).unwrap();
+        catch_up(&one, &two, 2);
+        let expected = ["a", "b", "c", "d", "e", "f"];
+        assert_eq!(read(&one), expected);
+        assert_eq!(read(&two), expected);
+        assert_eq!((one.log().high_watermark(), two.log().high_watermark()), (6, 6));
+
+        // What was dropped is gone from the disk too.
+        drop(two);
+        let two = Partition::new(Log::open(&b.path().join("t"), limits(200)).unwrap());
+        assert_eq!(read(&two), expected);
+        two.assign(2, &led_by(1, 2), Instant::now());
+        assert_eq!(two.position(2).map(|at| (at.offset, at.last_epoch)), Some((6, 2)));
+    }
+
+    #[test]
+    fn a_follower_starts_again_where_the_leader_starts() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let one = Partition::new(Log::create(&a.path().join("t"), limits(200)).unwrap());
+        let two = Partition::new(Log::create(&b.path().join("t"), limits(200)).unwrap());
+        let alone = Placement { isr: vec![1], ..led_by(1, 0) };
+        one.assign(1, &alone, Instant::now());
+        two.assign(2, &alone, Instant::now());
+        for i in 0..20 {
+            append(&one, &batch(&["old"], i, None)).unwrap();
+        }
+        catch_up(&one, &two, 0);
+        for i in 20..40 {
+            append(&one, &batch(&["new"], i, None)).unwrap();
+        }
+        let settings = TopicSettings { retention_bytes: 300, retention_ms: -1, ..Default::default() };
+        one.apply_retention(&settings, 0).unwrap();
+        let start = one.log().start_offset();
+        assert!(start > 20 && start < 40, "{start}");
+        catch_up(&one, &two, 0);
+        let ends = |p: &Partition| {
+            let log = p.log();
+            (log.start_offset(), log.end_offset())
+        };
+        assert_eq!(ends(&one), (start, 40));
+        assert_eq!(ends(&two), (start, 40));
+        drop(two);
+        let two = Partition::new(Log::open(&b.path().join("t"), limits(200)).unwrap());
+        assert_eq!(ends(&two), (start, 40));
+    }
+
+    #[test]
+    fn compaction_does_not_rely_on_unconfirmed_batches() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Every batch gets its own segment.
+        let p = Partition::new(Log::create(&tmp.path().join("t"), limits(1)).unwrap());
+        p.assign(1, &led_by(1, 0), Instant::now());
+        let one = |key, producer| keyed(&[(key, Some("v"))], 1, producer, Compression::None);
+        for (key, producer) in [("a", (7, 0)), ("b", (7, 1)), ("b", (8, 0)), ("c", (8, 1))] {
+            append(&p, &one(key, producer)).unwrap();
+        }
+        let at = Position { offset: 4, last_epoch: 0, high_watermark: 0 };
+        p.serve(2, (0, 0), at, 1, true, Instant::now()).unwrap();
+        append(&p, &one("d", (7, 2))).unwrap();
+        assert_eq!(p.log().high_watermark(), 4);
+        p.compact(&compacting(), 1000).unwrap();
+        assert!(p.log().compaction.clean_until > 2, "nothing was compacted");
+
+        // Another leader does not have the last batch, so the producer sends it again.
+        p.assign(1, &led_by(2, 1), Instant::now());
+        p.follow(1, p.position(1).unwrap(), Answer::Diverged { epoch: 0, end: 4 }).unwrap();
+        assert_eq!(p.log().end_offset(), 4);
+        p.assign(1, &led_by(1, 2), Instant::now());
+        assert_eq!(append(&p, &one("d", (7, 2))), Ok(4));
+    }
+
+    #[test]
+    fn a_later_election_leaves_open_what_became_of_a_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Partition::new(Log::create(&tmp.path().join("t"), limits(1 << 20)).unwrap());
+        p.assign(1, &led_by(1, 0), Instant::now());
+        let b = batch(&["a"], 0, None);
+        let appended = p.append_if(&b, &validate(&b, usize::MAX, i64::MAX / 2).unwrap(), 1).unwrap();
+        assert_eq!(p.is_confirmed(&appended, 1), Ok(false));
+        p.assign(1, &led_by(2, 1), Instant::now());
+        assert_eq!(p.is_confirmed(&appended, 1), Err(ResponseError::NotLeaderOrFollower));
+        // There may be another record at this offset by now.
+        p.assign(1, &Placement { isr: vec![1], ..led_by(1, 2) }, Instant::now());
+        assert_eq!(p.log().high_watermark(), 1);
+        assert_eq!(p.is_confirmed(&appended, 1), Err(ResponseError::NotLeaderOrFollower));
+    }
+
+    #[test]
+    fn followers_with_other_metadata_have_to_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Partition::new(Log::create(&tmp.path().join("t"), limits(1 << 20)).unwrap());
+        p.assign(1, &Placement { version: 3, ..led_by(1, 1) }, Instant::now());
+        append(&p, &batch(&["a"], 0, None)).unwrap();
+        let at = Position { offset: 1, last_epoch: 1, high_watermark: 0 };
+        let serve = |epoch| p.serve(2, epoch, at, 1, true, Instant::now()).unwrap().is_some();
+        for other in [(1, 2), (1, 4), (0, 3), (2, 3)] {
+            assert!(!serve(other), "{other:?}");
+            assert_eq!(p.log().high_watermark(), 0, "{other:?} must not count");
+        }
+        assert!(serve((1, 3)));
+        assert_eq!(p.log().high_watermark(), 1);
+    }
+
+    #[test]
+    fn epochs_whose_batches_did_not_arrive_are_forgotten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Partition::new(Log::create(&tmp.path().join("t"), limits(1 << 20)).unwrap());
+        p.assign(2, &led_by(1, 7), Instant::now());
+        let mut misplaced = batch(&["b"], 0, None).to_vec();
+        misplaced[..8].copy_from_slice(&10i64.to_be_bytes());
+        let answer = Answer::Records {
+            high_watermark: 0,
+            next: 11,
+            gaps_until: 5,
+            epochs: vec![(7, 3)],
+            records: [&batch(&["a"], 0, None)[..], &misplaced].concat().into(),
+        };
+        assert!(p.follow(7, p.position(7).unwrap(), answer).is_err());
+        // Otherwise the leader would take the two logs for equal.
+        assert_eq!(p.position(7).map(|at| (at.offset, at.last_epoch)), Some((1, 0)));
     }
 
     #[test]
@@ -1687,7 +2352,7 @@ mod tests {
         let never = TopicSettings { delete: false, ..settings(1, 1) };
         assert_eq!(p.apply_retention(&never, 9000).unwrap(), 0);
 
-        let (reader, _) = p.log().plan_read(0, false).unwrap().unwrap();
+        let (reader, _) = p.log().plan_read(0, View::Confirmed).unwrap().unwrap();
         let newest: Vec<_> = p.log().segments.iter().map(|s| s.max_timestamp).collect();
         // The second segment's newest record is just within the limit.
         assert_eq!(p.apply_retention(&settings(1000, -1), newest[1] + 1000).unwrap(), 1);
@@ -1879,7 +2544,7 @@ mod tests {
                     }
                     17 | 18 => {
                         let max_keys = 1 + random(6) as usize;
-                        let before = p.log().compaction;
+                        let before = p.log().compaction.clone();
                         p.compact_with(&settings, now, max_keys).unwrap();
                         passes += i32::from(p.log().compaction != before);
                     }

@@ -28,6 +28,8 @@ pub struct BatchHeader {
     pub base_offset: i64,
     /// Size of the whole batch, header included.
     pub size: usize,
+    /// Which leader appended it.
+    pub leader_epoch: i32,
     pub magic: u8,
     pub crc: u32,
     pub attributes: i16,
@@ -51,6 +53,7 @@ impl BatchHeader {
         let header = Self {
             base_offset: i64_at(0),
             size,
+            leader_epoch: i32_at(12),
             magic: b[16],
             crc: i32_at(17) as u32,
             attributes: i16_at(21),

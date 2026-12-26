@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context, ensure};
 use bytes::Bytes;
@@ -63,14 +63,14 @@ impl std::error::Error for Stopped {}
 /// Calls `f` for every batch, after checking that it is intact.
 fn each_batch(
     source: &Source,
-    stop: &AtomicBool,
+    stop: &AtomicU32,
     mut f: impl FnMut(BatchHeader, Bytes) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     let file = File::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut pos = 0;
     while pos < source.size {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) > 0 {
             return Err(Stopped.into());
         }
         let damaged = || format!("{} is damaged at byte {pos}", source.path.display());
@@ -94,6 +94,10 @@ fn each_batch(
 pub struct Newest {
     /// By 128-bit keyed hash, so that memory does not depend on the size of keys.
     offsets: HashMap<[u8; 16], i64>,
+    /// Base offset of the last batch of every producer below `end`. It carries the
+    /// sequence number to expect next, so it stays even if none of its records do.
+    /// Later batches don't count, as they may not be confirmed and could still go.
+    last_batches: HashMap<i64, i64>,
     hasher: SipHasher13,
     /// Records from here on have not been looked at.
     pub end: i64,
@@ -107,13 +111,15 @@ impl Newest {
         to: i64,
         aborted: &Aborted,
         max_keys: usize,
-        stop: &AtomicBool,
+        stop: &AtomicU32,
     ) -> anyhow::Result<Self> {
         let hasher = SipHasher13::new_with_key(Uuid::new_v4().as_bytes());
-        let mut newest = Self { offsets: HashMap::new(), hasher, end: to };
+        let mut newest = Self { offsets: HashMap::new(), last_batches: HashMap::new(), hasher, end: to };
         for source in sources {
             let finished = each_batch(source, stop, |header, batch| {
-                if header.last_offset() < from || header.is_control() || aborted.contains(&header) {
+                let skip = header.last_offset() < from || aborted.contains(&header);
+                if header.is_control() || skip {
+                    newest.note_last(&header);
                     return Ok(true);
                 }
                 let known = newest.offsets.len();
@@ -121,6 +127,7 @@ impl Newest {
                     newest.end = header.base_offset;
                     return Ok(false);
                 }
+                newest.note_last(&header);
                 let payload = header.payload(&batch)?;
                 for r in header.records(&payload)? {
                     if let Some(key) = r.key {
@@ -135,6 +142,12 @@ impl Newest {
             }
         }
         Ok(newest)
+    }
+
+    fn note_last(&mut self, header: &BatchHeader) {
+        if header.producer_id >= 0 && !header.is_control() {
+            self.last_batches.insert(header.producer_id, header.base_offset);
+        }
     }
 
     fn digest(&self, key: &[u8]) -> [u8; 16] {
@@ -154,9 +167,6 @@ pub struct Rules<'a> {
     pub newest: &'a Newest,
     pub now_ms: i64,
     pub delete_retention_ms: i64,
-    /// Base offset of the last batch of every producer. It carries the sequence
-    /// number to expect next, so it stays even if none of its records do.
-    pub last_batches: &'a HashMap<i64, i64>,
     pub aborted: &'a Aborted,
     /// How far earlier passes got. Aborted data below this is gone.
     pub clean_until: i64,
@@ -180,7 +190,8 @@ impl Rules<'_> {
             .iter()
             .filter(|r| !aborted && self.newest.is_current(r) && (r.has_value || !tombstones_expired))
             .collect();
-        if kept.is_empty() && self.last_batches.get(&header.producer_id) != Some(&header.base_offset) {
+        let is_last = self.newest.last_batches.get(&header.producer_id) == Some(&header.base_offset);
+        if kept.is_empty() && !is_last {
             return Ok(None);
         }
         // The clock for tombstones starts when compaction first keeps them:
@@ -218,7 +229,7 @@ pub fn rewrite(
     sources: &[Source],
     out: &File,
     rules: &Rules,
-    stop: &AtomicBool,
+    stop: &AtomicU32,
     mut wrote: impl FnMut(&BatchHeader),
 ) -> anyhow::Result<bool> {
     let mut out = BufWriter::with_capacity(1 << 20, out);

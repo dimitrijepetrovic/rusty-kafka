@@ -11,6 +11,7 @@ import java.util.stream.*;
 import org.apache.kafka.clients.admin.*;
 import org.apache.kafka.clients.consumer.*;
 import org.apache.kafka.clients.producer.*;
+import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.*;
 import org.apache.kafka.common.requests.ListOffsetsRequest;
 import org.apache.kafka.common.serialization.*;
@@ -123,6 +124,21 @@ public class Txn {
             + p.lastSequence() + " open from " + p.currentTransactionStartOffset()).sorted().toList());
     }
 
+    /** Kafka confirms the end of a transaction before consumers can see it. */
+    static void settled(TopicPartition tp) throws Exception {
+        long deadline = System.currentTimeMillis() + 20000;
+        while (end(tp, "read_committed") != end(tp, "read_uncommitted")) {
+            if (System.currentTimeMillis() > deadline) throw new IllegalStateException("never settled: " + tp);
+            Thread.sleep(20);
+        }
+    }
+
+    static long end(TopicPartition tp, String isolation) {
+        try (var c = consumer(isolation)) {
+            return c.endOffsets(List.of(tp)).get(tp);
+        }
+    }
+
     static void visibility() throws Exception {
         var tp = topic("", 2);
         var other = new TopicPartition(tp.topic(), 1);
@@ -136,6 +152,7 @@ public class Txn {
         describe("open", "a");
         producers("open", tp);
         p.commitTransaction();
+        settled(tp);
         both("committed", tp);
         describe("committed", "a");
         producers("committed", tp);
@@ -143,6 +160,8 @@ public class Txn {
         send(p, tp, "c");
         send(p, other, "x");
         p.abortTransaction();
+        settled(tp);
+        settled(other);
         both("aborted", tp);
         both("aborted elsewhere", other);
         describe("aborted", "a");
@@ -154,6 +173,7 @@ public class Txn {
         p.beginTransaction();
         send(p, tp, "d");
         p.commitTransaction();
+        settled(tp);
         both("last", tp);
         describe("last", "a");
         var listed = admin.listTransactions().all().get().stream()
@@ -280,6 +300,10 @@ public class Txn {
 
     static void times() throws Exception {
         var tp = topic("", 1);
+        // The records are years old, and could be deleted at any time.
+        var keep = new AlterConfigOp(new ConfigEntry("retention.ms", "-1"), AlterConfigOp.OpType.SET);
+        var resource = new ConfigResource(ConfigResource.Type.TOPIC, tp.topic());
+        admin.incrementalAlterConfigs(Map.of(resource, List.of(keep))).all().get();
         var p = producer("a");
         p.initTransactions();
         for (int i = 0; i < 2; i++) {
