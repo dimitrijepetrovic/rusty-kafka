@@ -188,7 +188,7 @@ impl Rules<'_> {
         let tombstones_expired = horizon.is_some_and(|h| self.now_ms >= h);
         let kept: Vec<_> = records
             .iter()
-            .filter(|r| !aborted && self.newest.is_current(r) && (r.has_value || !tombstones_expired))
+            .filter(|r| !aborted && self.newest.is_current(r) && (r.value.is_some() || !tombstones_expired))
             .collect();
         let is_last = self.newest.last_batches.get(&header.producer_id) == Some(&header.base_offset);
         if kept.is_empty() && !is_last {
@@ -196,7 +196,7 @@ impl Rules<'_> {
         }
         // The clock for tombstones starts when compaction first keeps them:
         // from then on a consumer may no longer see what they deleted.
-        let new_horizon = (horizon.is_none() && kept.iter().any(|r| !r.has_value))
+        let new_horizon = (horizon.is_none() && kept.iter().any(|r| r.value.is_none()))
             .then(|| self.now_ms.saturating_add(self.delete_retention_ms));
         if kept.len() == records.len() && new_horizon.is_none() {
             return Ok(Some(batch));

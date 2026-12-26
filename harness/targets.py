@@ -19,8 +19,6 @@ KCAT_IMAGE = "edenhill/kcat:1.7.1"
 
 
 class Target:
-    # Start of the names of cases that make no sense here.
-    not_applicable = ()
     name = ""
     port = 0
 
@@ -177,8 +175,6 @@ class RustyCluster:
     """Three nodes, each with a copy of everything. `kill` kills all of them."""
 
     name = "rusty-cluster"
-    # Transactions are refused in a cluster until their state is replicated.
-    not_applicable = ("txn_", "zz_transaction_")
 
     def __init__(self):
         self.nodes = [RustyNode(n) for n in (1, 2, 3)]

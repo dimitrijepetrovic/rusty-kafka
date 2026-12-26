@@ -4,9 +4,10 @@
     harness/failover.py                  # 5 rounds with SIGKILL
     harness/failover.py --rounds 20
     harness/failover.py --graceful       # with SIGTERM
+    harness/failover.py --copy           # a consumer group that copies with transactions
 
 Afterwards every record that the producer was told is safe must be there, exactly once
-and at the offset that it was told.
+and at the offset that it was told. With --copy, every record must have been copied exactly once.
 """
 
 import argparse
@@ -17,7 +18,7 @@ import sys
 import threading
 import time
 
-from targets import KAFKA, RustyCluster
+from targets import KAFKA, ROOT, RustyCluster
 
 TOPIC = "failover"
 PARTITIONS = 3
@@ -28,9 +29,9 @@ def tool(name, *args, **kwargs):
     return subprocess.run([str(KAFKA / "bin" / name), *args], **kwargs)
 
 
-def describe(bootstrap):
+def describe(bootstrap, topic=TOPIC):
     """Leader and nodes in sync of every partition."""
-    out = tool("kafka-topics.sh", "--bootstrap-server", bootstrap, "--describe", "--topic", TOPIC).stdout
+    out = tool("kafka-topics.sh", "--bootstrap-server", bootstrap, "--describe", "--topic", topic).stdout
     found = re.findall(r"Partition: (\d+)\s+Leader: (\S+)\s+Replicas: \S+\s+Isr: (\S*)", out)
     return {int(p): (leader, set(isr.split(","))) for p, leader, isr in found}
 
@@ -52,17 +53,70 @@ def consume(bootstrap, partition, count):
     return [(int(o), int(v)) for o, v in re.findall(r"^Offset:(\d+)\t(\d+)$", out, re.M)]
 
 
+def copy(cluster, args):
+    """Kills nodes in turn while Txn.java copies records. Every node coordinates something."""
+    copier = subprocess.Popen(
+        ["java", "-cp", str(KAFKA / "libs/*"), str(ROOT / "harness/Txn.java"), cluster.bootstrap, "copy", "copy-"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    progress, facts = [], {}
+
+    def collect():
+        for line in copier.stdout:
+            if line.startswith("copied "):
+                count = int(line.split()[1])
+                if not progress or progress[-1][1] != count:
+                    progress.append((time.monotonic(), count))
+            else:
+                key, _, value = line.strip().partition(": ")
+                facts[key] = value
+
+    reader = threading.Thread(target=collect)
+    reader.start()
+    try:
+        wait_for("first copies", lambda: progress and progress[-1][1] > 1000)
+        for round_ in range(args.rounds):
+            node = cluster.nodes[round_ % 3]
+            before = time.monotonic()
+            node.stop() if args.graceful else node.kill()
+            gone = time.monotonic()
+            count = progress[-1][1]
+            wait_for("copies after that", lambda: progress[-1][1] > count + 5000)
+            times = [t for t, _ in list(progress) if t > before - 1]
+            pause = max(b - a for a, b in zip(times, times[1:]))
+            print(f"round {round_ + 1}: node {node.node} gone, copying paused for {pause:.2f} s, "
+                  f"{progress[-1][1]} records so far", flush=True)
+            node.start(fresh=False)
+            wait_for("everyone in sync", lambda: all(
+                len(isr) == 3 for topic in ("copy-in", "copy-out", "__consumer_offsets", "__transaction_state")
+                for _, isr in describe(cluster.bootstrap, topic).values()))
+        copier.stdin.write("\n")
+        copier.stdin.flush()
+        copier.wait(180)
+        reader.join()
+    finally:
+        if copier.poll() is None:
+            copier.kill()
+    print(", ".join(f"{k}: {v}" for k, v in facts.items()))
+    bad = [k for k in ("refused", "lost", "twice", "out of order") if facts.get(k) != "0"]
+    print(f"PROBLEMS: {bad}" if bad else "no problems")
+    return bool(bad)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--rate", type=int, default=2000, help="records per second")
     parser.add_argument("--graceful", action="store_true", help="stop nodes instead of killing them")
+    parser.add_argument("--copy", action="store_true", help="copy with a consumer group and transactions")
     args = parser.parse_args()
 
     cluster = RustyCluster()
     cluster.start()
     producer = None
     try:
+        if args.copy:
+            return copy(cluster, args)
         made = tool(
             "kafka-topics.sh", "--bootstrap-server", cluster.bootstrap,
             "--create", "--topic", TOPIC, "--partitions", str(PARTITIONS), "--replication-factor", "3",

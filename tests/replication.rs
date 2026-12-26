@@ -331,7 +331,7 @@ impl Simulation {
         }
         let Some(log) = &self.nodes[&to].log else { return };
         let batch = record(&format!("k{}", p.count % 5), &value, i as i64, p.sequence, timestamp);
-        match log.append_if(&batch, &validate(&batch, usize::MAX, i64::MAX / 2).unwrap(), 1) {
+        match log.append_if(&batch, &validate(&batch, usize::MAX, i64::MAX / 2).unwrap(), 1, None) {
             Ok(appended) => p.sent = Some((to, appended)),
             Err(ResponseError::NotLeaderOrFollower) => {}
             // An outdated leader may lack what others have confirmed since, or have what

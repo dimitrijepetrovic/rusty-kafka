@@ -205,14 +205,50 @@ pub fn marker(producer_id: i64, producer_epoch: i16, commit: bool, now_ms: i64) 
     (BatchHeader::parse(&b).expect("just built"), b)
 }
 
-/// A record as it is stored. Only what compaction needs is decoded.
+/// A batch with one record for each key and value. Without a value, the key is
+/// marked as deleted.
+pub fn keyed(records: &[(Vec<u8>, Option<Vec<u8>>)], now_ms: i64) -> anyhow::Result<(BatchHeader, Bytes)> {
+    let mut b = BytesMut::zeroed(HEADER_LEN);
+    let mut record = BytesMut::new();
+    for (i, (key, value)) in records.iter().enumerate() {
+        record.clear();
+        // Neither attributes nor a different time than the batch.
+        record.extend_from_slice(&[0, 0]);
+        write_varint(&mut record, i as i64);
+        write_varint(&mut record, key.len() as i64);
+        record.extend_from_slice(key);
+        write_varint(&mut record, value.as_ref().map_or(-1, |v| v.len() as i64));
+        record.extend_from_slice(value.as_deref().unwrap_or_default());
+        // No headers.
+        record.put_u8(0);
+        write_varint(&mut b, record.len() as i64);
+        b.extend_from_slice(&record);
+    }
+    let length = i32::try_from(b.len() - PREFIX_LEN).context("batch too large")?;
+    let count = i32::try_from(records.len())?;
+    ensure!(count > 0, "a batch needs records");
+    b[8..12].copy_from_slice(&length.to_be_bytes());
+    b[16] = MAGIC;
+    b[23..27].copy_from_slice(&(count - 1).to_be_bytes());
+    b[27..35].copy_from_slice(&now_ms.to_be_bytes());
+    b[35..43].copy_from_slice(&now_ms.to_be_bytes());
+    // Neither producer id, producer epoch nor sequence number.
+    b[43..57].fill(0xff);
+    b[57..61].copy_from_slice(&count.to_be_bytes());
+    let crc = crc32c::crc32c(&b[CRC_START..]);
+    b[17..21].copy_from_slice(&crc.to_be_bytes());
+    let b = b.freeze();
+    Ok((BatchHeader::parse(&b).context("just built")?, b))
+}
+
+/// A record as it is stored. Headers are not decoded.
 #[derive(Debug)]
 pub struct Record<'a> {
     pub offset: i64,
     pub timestamp: i64,
     pub key: Option<&'a [u8]>,
     /// A record without a value marks its key as deleted.
-    pub has_value: bool,
+    pub value: Option<&'a [u8]>,
     attributes: u8,
     /// Everything after the timestamp, which does not depend on the batch's.
     tail: &'a [u8],
@@ -228,14 +264,7 @@ impl<'a> Record<'a> {
         let delta = read_varint(&mut b).filter(|d| (0..=i64::from(batch.last_offset_delta)).contains(d))?;
         let key = read_nullable(&mut b)?;
         let value = read_nullable(&mut b)?;
-        Some(Self {
-            offset: batch.base_offset + delta,
-            timestamp,
-            key,
-            has_value: value.is_some(),
-            attributes,
-            tail,
-        })
+        Some(Self { offset: batch.base_offset + delta, timestamp, key, value, attributes, tail })
     }
 
     fn encode(&self, base_timestamp: i64, out: &mut BytesMut) {
@@ -331,6 +360,7 @@ pub fn validate(records: &[u8], max_size: usize, now_ms: i64) -> Result<BatchHea
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kafka_protocol::records::RecordBatchDecoder;
 
     #[test]
     fn varints_round_trip() {
@@ -389,10 +419,10 @@ mod tests {
         let payload = header.payload(&b).unwrap();
         let records = header.records(&payload).unwrap();
         assert_eq!(
-            (records[0].key, records[0].has_value, records[0].timestamp),
+            (records[0].key, records[0].value.is_some(), records[0].timestamp),
             (Some(&b"k"[..]), true, 1000)
         );
-        assert_eq!((records[1].offset, records[1].has_value, records[1].timestamp), (1, false, 1002));
+        assert_eq!((records[1].offset, records[1].value.is_some(), records[1].timestamp), (1, false, 1002));
         assert_eq!(validate_keys(&header, &b), Ok(()));
         assert_eq!(header.rebuild(&b, &[&records[0], &records[1]], None).unwrap(), b);
 
@@ -425,5 +455,27 @@ mod tests {
             assert_eq!(check(&[bad]), Err(ResponseError::InvalidRecord), "{bad:?}");
         }
         assert_eq!(check(&[good, good]), Err(ResponseError::InvalidRecord), "the same offset twice");
+    }
+
+    #[test]
+    fn keyed_records_can_be_read_back() {
+        let long = vec![7; 300];
+        let records =
+            [(b"k1".to_vec(), Some(long.clone())), (b"k2".to_vec(), None), (long, Some(Vec::new()))];
+        let (header, batch) = keyed(&records, 1234).unwrap();
+        assert_eq!(validate(&batch, usize::MAX, 1234).unwrap().size, header.size);
+        let decoded = RecordBatchDecoder::decode(&mut batch.clone()).unwrap().records;
+        let read: Vec<_> = decoded.iter().map(|r| (r.key.clone().unwrap(), r.value.clone())).collect();
+        let expected = records.clone().map(|(k, v)| (Bytes::from(k), v.map(Bytes::from)));
+        assert_eq!(read, expected);
+        assert!(
+            decoded.iter().zip(0..).all(|(r, i)| (r.offset, r.timestamp, r.producer_id) == (i, 1234, -1))
+        );
+        let payload = header.payload(&batch).unwrap();
+        let own = header.records(&payload).unwrap();
+        let own: Vec<_> =
+            own.iter().map(|r| (r.key.unwrap().to_vec(), r.value.map(<[u8]>::to_vec))).collect();
+        assert_eq!(own, records);
+        assert!(keyed(&[], 0).is_err());
     }
 }

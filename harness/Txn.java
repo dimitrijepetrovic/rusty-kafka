@@ -2,7 +2,7 @@
 //
 //     java -cp 'build/kafka_2.13-4.4.0/libs/*' harness/Txn.java <bootstrap> <scenario> <name>
 //
-// Every scenario prints what it observed, one fact per line. Topics and ids start with <name>.
+// "copy" is run by failover.py instead. Every scenario prints what it observed, one fact per line. Topics and ids start with <name>.
 
 import java.time.Duration;
 import java.util.*;
@@ -38,6 +38,7 @@ public class Txn {
             case "compaction" -> compaction();
             case "beforeCrash" -> beforeCrash();
             case "afterCrash" -> afterCrash();
+            case "copy" -> copy();
             default -> throw new IllegalArgumentException(args[1]);
         }
         System.out.flush();
@@ -514,5 +515,130 @@ public class Txn {
         a.commitTransaction();
         both("in the end", tp);
         describe("in the end", "a");
+    }
+
+    static final int COPIED_PARTITIONS = 6;
+    static volatile boolean writing = true, copying = true;
+    static final java.util.concurrent.atomic.AtomicLong copied = new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * Two members of a consumer group copy records from one topic to another, exactly once, while another
+     * producer writes them. Prints how many it has copied, until a line on standard input ends it. Then every
+     * record must have been copied once, in its order. Meant to run while nodes fail.
+     */
+    static void copy() throws Exception {
+        var topics = Stream.of("in", "out").map(t -> new NewTopic(name + t, COPIED_PARTITIONS, (short) 3)).toList();
+        admin.createTopics(topics).all().get();
+        var written = new long[1];
+        var refused = Collections.synchronizedList(new ArrayList<String>());
+        var writer = new Thread(() -> {
+            Map<String, Object> settings = Map.of("bootstrap.servers", bootstrap, "acks", "all");
+            try (var p = new KafkaProducer<>(settings, new StringSerializer(), new StringSerializer())) {
+                for (; writing; written[0]++) {
+                    p.send(new ProducerRecord<>(name + "in", (int) (written[0] % COPIED_PARTITIONS), null, "" + written[0]),
+                        (m, e) -> { if (e != null) refused.add(e.toString()); });
+                    if (written[0] % 10 == 0) Thread.sleep(5);
+                }
+            } catch (InterruptedException e) {
+                throw new RuntimeException(e);
+            }
+        });
+        writer.start();
+        var troubles = Collections.synchronizedMap(new TreeMap<String, Integer>());
+        var copiers = IntStream.range(0, 2).mapToObj(i -> new Thread(() -> {
+            // A copier that cannot go on is replaced, as an application would be started again.
+            while (copying) {
+                try {
+                    copier("copier" + i, troubles);
+                } catch (Exception e) {
+                    troubles.merge("replaced after " + e.getClass().getSimpleName(), 1, Integer::sum);
+                }
+            }
+        })).toList();
+        copiers.forEach(Thread::start);
+        var ended = new Thread(() -> { try { System.in.read(); } catch (java.io.IOException e) { } writing = false; });
+        ended.start();
+        long deadline = Long.MAX_VALUE;
+        while (writer.isAlive() || copied.get() < written[0]) {
+            System.out.println("copied " + copied.get());
+            if (!writer.isAlive() && deadline == Long.MAX_VALUE) deadline = System.currentTimeMillis() + 60000;
+            if (System.currentTimeMillis() > deadline) break;
+            Thread.sleep(50);
+        }
+        // Whatever comes too often would come now.
+        Thread.sleep(1000);
+        copying = false;
+        for (var c : copiers) c.join();
+        long lost = 0, twice = 0, disordered = 0;
+        for (int i = 0; i < COPIED_PARTITIONS; i++) {
+            var seen = new HashSet<Long>();
+            long last = -1;
+            for (long v : values(new TopicPartition(name + "out", i))) {
+                if (!seen.add(v)) twice++;
+                else if (v < last) disordered++;
+                last = Math.max(last, v);
+            }
+            for (long v = i; v < written[0]; v += COPIED_PARTITIONS) if (!seen.contains(v)) lost++;
+        }
+        say("troubles", troubles);
+        say("refused", refused.size());
+        say("written", written[0]);
+        say("lost", lost);
+        say("twice", twice);
+        say("out of order", disordered);
+    }
+
+    static List<Long> values(TopicPartition tp) {
+        try (var c = consumer("read_committed", "default.api.timeout.ms", 60000)) {
+            c.assign(List.of(tp));
+            c.seekToBeginning(List.of(tp));
+            long end = c.endOffsets(List.of(tp)).get(tp);
+            var got = new ArrayList<Long>();
+            while (c.position(tp) < end) for (var r : c.poll(Duration.ofMillis(200))) got.add(Long.parseLong(r.value()));
+            return got;
+        }
+    }
+
+    static void copier(String id, Map<String, Integer> troubles) throws Exception {
+        try (var p = producer(id, "transaction.timeout.ms", 10000, "max.block.ms", 60000);
+             var c = consumer("read_committed", "group.id", name + "g", "session.timeout.ms", 10000,
+                 "max.poll.records", 100, "default.api.timeout.ms", 60000)) {
+            p.initTransactions();
+            c.subscribe(List.of(name + "in"));
+            while (copying) {
+                var records = c.poll(Duration.ofMillis(100));
+                if (records.isEmpty()) continue;
+                try {
+                    p.beginTransaction();
+                    var next = new HashMap<TopicPartition, OffsetAndMetadata>();
+                    for (var r : records) {
+                        p.send(new ProducerRecord<>(name + "out", r.partition(), null, r.value()));
+                        next.put(new TopicPartition(r.topic(), r.partition()), new OffsetAndMetadata(r.offset() + 1));
+                    }
+                    p.sendOffsetsToTransaction(next, c.groupMetadata());
+                    while (true) {
+                        try {
+                            p.commitTransaction();
+                            break;
+                        } catch (org.apache.kafka.common.errors.TimeoutException e) {
+                            troubles.merge("commit repeated", 1, Integer::sum);
+                        }
+                    }
+                    copied.addAndGet(records.count());
+                } catch (org.apache.kafka.common.errors.ProducerFencedException
+                         | org.apache.kafka.common.errors.InvalidProducerEpochException e) {
+                    throw e;
+                } catch (KafkaException e) {
+                    troubles.merge("aborted after " + e.getClass().getSimpleName(), 1, Integer::sum);
+                    p.abortTransaction();
+                    // Back to what has been committed.
+                    var committed = c.committed(c.assignment());
+                    for (var tp : c.assignment()) {
+                        var at = committed.get(tp);
+                        if (at == null) c.seekToBeginning(List.of(tp)); else c.seek(tp, at);
+                    }
+                }
+            }
+        }
     }
 }

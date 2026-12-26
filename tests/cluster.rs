@@ -5,9 +5,11 @@ mod common;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use common::*;
 use kafka_protocol::ResponseError;
 use kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic;
@@ -15,7 +17,16 @@ use kafka_protocol::messages::create_topics_request::CreatableReplicaAssignment;
 use kafka_protocol::messages::delete_topics_request::DeleteTopicState;
 use kafka_protocol::messages::incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
 use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
+use kafka_protocol::messages::offset_commit_request::{
+    OffsetCommitRequestPartition, OffsetCommitRequestTopic,
+};
+use kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestGroup;
+use kafka_protocol::messages::sync_group_request::SyncGroupRequestAssignment;
+use kafka_protocol::messages::txn_offset_commit_request::{
+    TxnOffsetCommitRequestPartition, TxnOffsetCommitRequestTopic,
+};
 use kafka_protocol::messages::*;
+use kafka_protocol::protocol::Request;
 use kafka_protocol::records::RecordBatchDecoder;
 use rusty_kafka::catalog::Catalog;
 use rusty_kafka::cluster::{Cluster, Config, Proposal};
@@ -30,13 +41,18 @@ use tokio::task::block_in_place;
 use tokio::time::sleep;
 use uuid::Uuid;
 
+const OFFSETS: &str = "__consumer_offsets";
 const PATIENCE: Duration = Duration::from_secs(30);
 
 struct Nodes {
     addresses: BTreeMap<i32, String>,
     dir: TempDir,
     running: BTreeMap<i32, (Runtime, u16)>,
+    /// Where to find the running ones, for tasks at work while that changes.
+    ports: Ports,
 }
+
+type Ports = Arc<Mutex<BTreeMap<i32, u16>>>;
 
 impl Nodes {
     async fn start() -> Self {
@@ -46,7 +62,12 @@ impl Nodes {
         }
         let addresses = (1..).zip(listeners.iter().map(|l| l.local_addr().unwrap().to_string())).collect();
         drop(listeners);
-        let mut nodes = Self { addresses, dir: tempfile::tempdir().unwrap(), running: BTreeMap::new() };
+        let mut nodes = Self {
+            addresses,
+            dir: tempfile::tempdir().unwrap(),
+            running: BTreeMap::new(),
+            ports: Ports::default(),
+        };
         nodes.run(&[1, 2, 3]).await;
         nodes
     }
@@ -69,11 +90,13 @@ impl Nodes {
         for (id, runtime, port) in starting {
             let port = tokio::time::timeout(PATIENCE, port).await.expect("node does not start").unwrap();
             self.running.insert(id, (runtime, port));
+            self.ports.lock().unwrap().insert(id, port);
         }
     }
 
     fn kill(&mut self, id: i32) {
         let (runtime, _) = self.running.remove(&id).unwrap();
+        self.ports.lock().unwrap().remove(&id);
         block_in_place(|| runtime.shutdown_timeout(Duration::from_secs(5)));
     }
 
@@ -136,12 +159,13 @@ fn run_node(
             };
             let config = Config { id, nodes, tick: Duration::from_millis(20) };
             let cluster = Cluster::open(&dir, config, Arc::clone(&catalog)).unwrap();
+            let calls = cluster.calls();
             tokio::spawn(async move { panic!("node {id} failed: {:#}", cluster.run(listener).await) });
 
             let clients = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = clients.local_addr().unwrap().port();
             catalog.join(Address { host: "127.0.0.1".into(), port }).await;
-            let broker = broker(&dir, catalog, id, port);
+            let broker = broker(&dir, catalog, calls, id, port);
             ready.send(port).unwrap();
             server::serve(clients, broker).await;
         })
@@ -293,16 +317,30 @@ async fn any_node_can_change_what_all_nodes_know() {
         assert_eq!(response.error_code, 0);
         assert!(ids.insert(response.producer_id.0));
     }
-    let request = InitProducerIdRequest::default()
-        .with_transactional_id(Some(TransactionalId(s("tx"))))
-        .with_transaction_timeout_ms(1000);
-    let response = nodes.client(1).await.call(&request, 4).await;
-    assert_eq!(response.error_code, ResponseError::UnsupportedVersion.code());
+
+    // The first question for a coordinator creates its topic, which is not for others to change.
+    let find = |group: &str| FindCoordinatorRequest::default().with_coordinator_keys(vec![s(group)]);
+    let first = nodes.client(1).await.call(&find("g"), 4).await;
+    assert!([0, ResponseError::CoordinatorNotAvailable.code()].contains(&first.coordinators[0].error_code));
+    let ready = |m: &MetadataResponse| {
+        let leaders = leaders(m, OFFSETS);
+        !leaders.is_empty() && !leaders.contains(&-1)
+    };
+    let m = nodes.agree(ready).await;
+    assert!(topic(&m, OFFSETS).unwrap().is_internal);
+    assert_eq!(topic(&m, OFFSETS).unwrap().partitions[0].replica_nodes.len(), 3);
+    let mut c = nodes.client(leaders(&m, OFFSETS)[0]).await;
+    let refused = ResponseError::InvalidTopicException.code();
+    assert_eq!(write(&mut c, OFFSETS, 0, "x").await, refused);
+    assert_eq!(set_retention(&mut c, OFFSETS, "1").await, refused);
+    assert_eq!(try_create(&mut c, &creation("__transaction_state", 1)).await, refused);
+    let request = DeleteTopicsRequest::default().with_topic_names(vec![name(OFFSETS)]);
+    assert_eq!(c.call(&request, 5).await.responses[0].error_code, refused);
 
     // All nodes must send a consumer group to the same place.
     let mut used = HashSet::new();
     for i in 0..20 {
-        let request = FindCoordinatorRequest::default().with_coordinator_keys(vec![s(&format!("g{i}"))]);
+        let request = find(&format!("g{i}"));
         let mut answers = HashSet::new();
         for id in 1..=3 {
             let response = nodes.client(id).await.call(&request, 4).await;
@@ -421,6 +459,16 @@ async fn records_outlive_the_node_that_took_them() {
     let m = nodes.agree(|m| state(m, "t").is_some_and(|(_, isr)| isr == 3)).await;
     let mut c = nodes.client(state(&m, "t").unwrap().0).await;
     assert_eq!(read_all(&mut c, "t").await, written);
+
+    // Every node says what it knows about producers, not just the leader.
+    for id in 1..=3 {
+        let topic = describe_producers_request::TopicRequest::default()
+            .with_name(name("t"))
+            .with_partition_indexes(vec![0]);
+        let request = DescribeProducersRequest::default().with_topics(vec![topic]);
+        let r = nodes.client(id).await.call(&request, 0).await;
+        assert_eq!(r.topics[0].partitions[0].error_code, 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -469,4 +517,323 @@ async fn producers_learn_when_too_few_have_their_records() {
     let m = nodes.agree(|m| state(m, "t").is_some_and(|(_, isr)| isr == 2)).await;
     assert_eq!(state(&m, "t").unwrap().0, 1);
     assert_eq!(read_all(&mut nodes.client(1).await, "t").await, ["a", "b", "d", "e"]);
+}
+
+/// A client that carries on while nodes come and go.
+struct Persistent {
+    ports: Ports,
+    connections: BTreeMap<u16, Client>,
+}
+
+impl Persistent {
+    fn new(nodes: &Nodes) -> Self {
+        Self { ports: Arc::clone(&nodes.ports), connections: BTreeMap::new() }
+    }
+
+    async fn try_ask<R: Request>(&mut self, node: i32, request: &R, version: i16) -> Option<R::Response> {
+        let port = *self.ports.lock().unwrap().get(&node)?;
+        let mut client = match self.connections.remove(&port) {
+            Some(client) => client,
+            None => Client(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?),
+        };
+        client.0.set_nodelay(true).ok()?;
+        let answer = client.try_call(request, version);
+        let response = tokio::time::timeout(Duration::from_secs(15), answer).await.ok()?.ok()?;
+        self.connections.insert(port, client);
+        Some(response)
+    }
+
+    async fn leader(&mut self, topic: &str, partition: usize) -> Option<i32> {
+        let any = *self.ports.lock().unwrap().keys().next()?;
+        let m = self.try_ask(any, &MetadataRequest::default().with_topics(None), 12).await?;
+        leaders(&m, topic).get(partition).copied()
+    }
+
+    /// `kind` is 0 for a group and 1 for a transactional id.
+    async fn coordinator(&mut self, kind: i8, key: &str) -> Option<i32> {
+        let any = *self.ports.lock().unwrap().keys().next()?;
+        let request =
+            FindCoordinatorRequest::default().with_key_type(kind).with_coordinator_keys(vec![s(key)]);
+        let r = self.try_ask(any, &request, 4).await?;
+        (r.coordinators[0].error_code == 0).then_some(r.coordinators[0].node_id.0)
+    }
+
+    /// Repeats a request until it succeeds. Only errors that may go away are allowed.
+    async fn insist<R: Request>(
+        &mut self,
+        place: Place<'_>,
+        request: &R,
+        version: i16,
+        error: impl Fn(&R::Response) -> i16,
+    ) -> R::Response {
+        use ResponseError::*;
+        let start = Instant::now();
+        let mut last = None;
+        loop {
+            let node = match place {
+                Place::Leader(topic, partition) => self.leader(topic, partition).await,
+                Place::Coordinator(kind, key) => self.coordinator(kind, key).await,
+            };
+            if let Some(node) = node
+                && let Some(response) = self.try_ask(node, request, version).await
+            {
+                last = ResponseError::try_from_code(error(&response));
+                match last {
+                    None => return response,
+                    Some(
+                        NotLeaderOrFollower
+                        | LeaderNotAvailable
+                        | NotEnoughReplicas
+                        | NotEnoughReplicasAfterAppend
+                        | RequestTimedOut
+                        | NotCoordinator
+                        | CoordinatorNotAvailable
+                        | CoordinatorLoadInProgress
+                        | ConcurrentTransactions
+                        | UnstableOffsetCommit,
+                    ) => {}
+                    Some(e) => panic!("API {} at {place:?}: {e}", R::KEY),
+                }
+            }
+            assert!(start.elapsed() < PATIENCE, "API {} at {place:?}: still {last:?}", R::KEY);
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn offset(&mut self, group: &str) -> i64 {
+        let wanted = OffsetFetchRequestGroup::default().with_group_id(GroupId(s(group))).with_topics(None);
+        let request = OffsetFetchRequest::default().with_groups(vec![wanted]).with_require_stable(true);
+        let error = |r: &OffsetFetchResponse| {
+            let partitions = r.groups[0].topics.iter().flat_map(|t| &t.partitions);
+            partitions.map(|p| p.error_code).fold(r.groups[0].error_code, i16::max)
+        };
+        let r = self.insist(Place::Coordinator(0, group), &request, 8, error).await;
+        r.groups[0].topics.first().map_or(-1, |t| t.partitions[0].committed_offset)
+    }
+
+    /// What consumers see that skip aborted transactions. Waits for open ones to end.
+    async fn committed(&mut self, topic: &str, partition: i32) -> Vec<String> {
+        let (mut values, mut offset, mut aborting) = (Vec::new(), 0, HashSet::new());
+        let start = Instant::now();
+        loop {
+            let mut request = fetch(topic, Uuid::nil(), 12, offset).with_isolation_level(1);
+            request.max_wait_ms = 100;
+            request.topics[0].partitions[0].partition = partition;
+            let error = |r: &FetchResponse| r.responses[0].partitions[0].error_code;
+            let place = Place::Leader(topic, partition as usize);
+            let mut r = self.insist(place, &request, 12, error).await;
+            let p = &mut r.responses[0].partitions[0];
+            let mut records = p.records.take().unwrap_or_default();
+            if records.is_empty() {
+                if p.last_stable_offset == p.high_watermark && offset == p.high_watermark {
+                    return values;
+                }
+                assert!(start.elapsed() < PATIENCE, "{topic}-{partition}: a transaction stays open");
+                continue;
+            }
+            let mut aborted = p.aborted_transactions.take().unwrap_or_default();
+            for r in RecordBatchDecoder::decode_all(&mut records).unwrap().into_iter().flat_map(|s| s.records)
+            {
+                aborted.retain(|a| {
+                    let begins = a.first_offset <= r.offset;
+                    if begins {
+                        aborting.insert(a.producer_id.0);
+                    }
+                    !begins
+                });
+                if r.offset < offset {
+                    continue;
+                }
+                offset = r.offset + 1;
+                if r.control {
+                    aborting.remove(&r.producer_id);
+                } else if !aborting.contains(&r.producer_id) {
+                    values.push(String::from_utf8(r.value.unwrap().to_vec()).unwrap());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Place<'a> {
+    Leader(&'a str, usize),
+    Coordinator(i8, &'a str),
+}
+
+const SPREAD: i32 = 6;
+
+/// Runs transactions that write their number to every partition of "t" and commit
+/// it for a group, until told to stop. Every third one is aborted. Returns the numbers
+/// of the others.
+async fn transact(mut c: Persistent, id: String, stop: Arc<AtomicBool>) -> Vec<i64> {
+    let tid = || TransactionalId(s(&id));
+    let request = InitProducerIdRequest::default()
+        .with_transactional_id(Some(tid()))
+        .with_transaction_timeout_ms(120_000);
+    let r = c.insist(Place::Coordinator(1, &id), &request, 5, |r| r.error_code).await;
+    let mut producer = (r.producer_id, r.producer_epoch);
+    let mut committed = Vec::new();
+    for number in 0.. {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        for partition in 0..SPREAD {
+            let records = transactional_batch(&format!("{id}-{number}"), producer, 0);
+            let mut request = produce("t", Uuid::nil(), 12, records).with_transactional_id(Some(tid()));
+            request.topic_data[0].partition_data[0].index = partition;
+            let error = |r: &ProduceResponse| r.responses[0].partition_responses[0].error_code;
+            c.insist(Place::Leader("t", partition as usize), &request, 12, error).await;
+        }
+        let partition = TxnOffsetCommitRequestPartition::default().with_committed_offset(number);
+        let topic =
+            TxnOffsetCommitRequestTopic::default().with_name(name("t")).with_partitions(vec![partition]);
+        let request = TxnOffsetCommitRequest::default()
+            .with_transactional_id(tid())
+            .with_group_id(GroupId(s(&id)))
+            .with_producer_id(producer.0)
+            .with_producer_epoch(producer.1)
+            .with_generation_id_or_member_epoch(-1)
+            .with_topics(vec![topic]);
+        c.insist(Place::Coordinator(0, &id), &request, 5, |r| r.topics[0].partitions[0].error_code).await;
+        let commit = number % 3 != 2;
+        let request = EndTxnRequest::default()
+            .with_transactional_id(tid())
+            .with_producer_id(producer.0)
+            .with_producer_epoch(producer.1)
+            .with_committed(commit);
+        let r = c.insist(Place::Coordinator(1, &id), &request, 5, |r| r.error_code).await;
+        assert_eq!((r.producer_id, r.producer_epoch), (producer.0, producer.1 + 1));
+        producer = (r.producer_id, r.producer_epoch);
+        if commit {
+            committed.push(number);
+        }
+    }
+    committed
+}
+
+/// Joins a group once and stays its member until told to stop, committing offsets.
+/// Returns the last one.
+async fn take_part(mut c: Persistent, group: &str, stop: Arc<AtomicBool>) -> i64 {
+    let place = Place::Coordinator(0, group);
+    let needs_id = ResponseError::MemberIdRequired.code();
+    let error = |r: &JoinGroupResponse| if r.error_code == needs_id { 0 } else { r.error_code };
+    let first = c.insist(place, &joining(group, &s("")), 9, error).await;
+    let joined = c.insist(place, &joining(group, &first.member_id), 9, |r| r.error_code).await;
+    let assignment = SyncGroupRequestAssignment::default()
+        .with_member_id(joined.member_id.clone())
+        .with_assignment(Bytes::from_static(b"all"));
+    let sync = SyncGroupRequest::default()
+        .with_group_id(GroupId(s(group)))
+        .with_member_id(joined.member_id.clone())
+        .with_generation_id(joined.generation_id)
+        .with_protocol_type(joined.protocol_type.clone())
+        .with_protocol_name(joined.protocol_name.clone())
+        .with_assignments(vec![assignment]);
+    assert_eq!(c.insist(place, &sync, 5, |r| r.error_code).await.assignment, "all");
+    let mut offset = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let request = HeartbeatRequest::default()
+            .with_group_id(GroupId(s(group)))
+            .with_member_id(joined.member_id.clone())
+            .with_generation_id(joined.generation_id);
+        c.insist(place, &request, 4, |r| r.error_code).await;
+        assert_eq!(c.offset(group).await, if offset == 0 { -1 } else { offset });
+        offset += 1;
+        let partition = OffsetCommitRequestPartition::default().with_committed_offset(offset);
+        let topic = OffsetCommitRequestTopic::default().with_name(name("t")).with_partitions(vec![partition]);
+        let request = OffsetCommitRequest::default()
+            .with_group_id(GroupId(s(group)))
+            .with_member_id(joined.member_id.clone())
+            .with_generation_id_or_member_epoch(joined.generation_id)
+            .with_topics(vec![topic]);
+        c.insist(place, &request, 8, |r| r.topics[0].partitions[0].error_code).await;
+        sleep(Duration::from_millis(10)).await;
+    }
+    // Known after the last failure too.
+    let request = sync.with_assignments(Vec::new());
+    assert_eq!(c.insist(place, &request, 5, |r| r.error_code).await.assignment, "all");
+    offset
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_reaches_partitions_that_are_away() {
+    let mut nodes = Nodes::start().await;
+    let mut request = creation("t", -1);
+    request.topics[0].replication_factor = -1;
+    request.topics[0].assignments =
+        vec![CreatableReplicaAssignment::default().with_broker_ids(vec![BrokerId(1)])];
+    assert_eq!(try_create(&mut nodes.client(3).await, &request).await, 0);
+    let mut c = Persistent::new(&nodes);
+    let tid = || TransactionalId(s("x"));
+    let request = InitProducerIdRequest::default()
+        .with_transactional_id(Some(tid()))
+        .with_transaction_timeout_ms(120_000);
+    let r = c.insist(Place::Coordinator(1, "x"), &request, 5, |r| r.error_code).await;
+    let records = transactional_batch("v", (r.producer_id, r.producer_epoch), 0);
+    let request = produce("t", Uuid::nil(), 12, records).with_transactional_id(Some(tid()));
+    let error = |r: &ProduceResponse| r.responses[0].partition_responses[0].error_code;
+    c.insist(Place::Leader("t", 0), &request, 12, error).await;
+
+    nodes.kill(1);
+    let m = nodes.agree(|m| topic(m, "t").unwrap().partitions[0].leader_id == BrokerId(-1)).await;
+    assert_eq!(leaders(&m, "t"), [-1]);
+    let request = EndTxnRequest::default()
+        .with_transactional_id(tid())
+        .with_producer_id(r.producer_id)
+        .with_producer_epoch(r.producer_epoch)
+        .with_committed(true);
+    c.insist(Place::Coordinator(1, "x"), &request, 5, |r| r.error_code).await;
+    nodes.run(&[1]).await;
+    assert_eq!(c.committed("t", 0).await, ["v"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_and_transactions_outlive_their_coordinators() {
+    let mut nodes = Nodes::start().await;
+    let mut request = creation("t", SPREAD);
+    request.topics[0].replication_factor = 3;
+    let mut c = nodes.client(1).await;
+    assert_eq!(try_create(&mut c, &request).await, 0);
+    assert_eq!(set_config(&mut c, "t", "min.insync.replicas", "2").await, 0);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let workers: Vec<_> = (0..4)
+        .map(|i| tokio::spawn(transact(Persistent::new(&nodes), format!("tx{i}"), Arc::clone(&stop))))
+        .collect();
+    let member = tokio::spawn(take_part(Persistent::new(&nodes), "g", Arc::clone(&stop)));
+    for round in 0..6u64 {
+        sleep(Duration::from_millis(500 + round * 77)).await;
+        let id = 1 + (round % 3) as i32;
+        nodes.kill(id);
+        sleep(Duration::from_millis(1200)).await;
+        nodes.run(&[id]).await;
+        nodes
+            .agree(|m| {
+                m.topics.len() == 3
+                    && m.topics.iter().flat_map(|t| &t.partitions).all(|p| p.isr_nodes.len() == 3)
+            })
+            .await;
+    }
+    stop.store(true, Ordering::Relaxed);
+
+    let mut c = Persistent::new(&nodes);
+    let mut expected = BTreeMap::new();
+    for (i, worker) in workers.into_iter().enumerate() {
+        let id = format!("tx{i}");
+        let numbers = worker.await.unwrap();
+        assert!(numbers.len() > 10, "{numbers:?}");
+        assert_eq!(c.offset(&id).await, *numbers.last().unwrap());
+        expected.insert(id.clone(), numbers.iter().map(|n| format!("{id}-{n}")).collect::<Vec<_>>());
+    }
+    let offset = member.await.unwrap();
+    assert!(offset > 10);
+    assert_eq!(c.offset("g").await, offset);
+    for partition in 0..SPREAD {
+        let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for value in c.committed("t", partition).await {
+            found.entry(value.split('-').next().unwrap().to_owned()).or_default().push(value);
+        }
+        assert_eq!(found, expected, "partition {partition}");
+    }
 }

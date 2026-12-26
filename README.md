@@ -4,10 +4,9 @@ A message broker in Rust that speaks the Apache Kafka protocol, so existing Kafk
 unchanged. It is a learning project: the log and its replication are written from scratch.
 
 Status: a single node stores topics and serves producers, consumers and consumer groups, including
-transactions. Several nodes can form a cluster that replicates partitions, but **not yet consumer groups and
-transactions**: see [Clusters](#clusters). As with Kafka, **records older than 7 days are deleted** unless
-the topic or `--retention-ms` says otherwise. There is no authentication or encryption, so keep it on a
-trusted network.
+transactions. Several nodes can form a cluster that keeps all of that going when nodes fail: see
+[Clusters](#clusters). As with Kafka, **records older than 7 days are deleted** unless the topic or
+`--retention-ms` says otherwise. There is no authentication or encryption, so keep it on a trusted network.
 
 ## Run
 
@@ -37,11 +36,14 @@ if it was stopped in an orderly way, or 3 to 4.5 seconds if it was killed. A nod
 what the others do not have, copies what it missed, and counts as in sync again. **Both flags default to 1,
 as in Kafka**: without them, new topics are on one node only, and are gone if its disk is lost.
 
+Consumer groups and transactions are shared out between the nodes, by name. What a node must remember about
+them goes into the topics `__consumer_offsets` and `__transaction_state`, which are replicated like all
+others, on up to three nodes. The next leader reads them and goes on: members stay in their group, and a
+transaction that was being committed or aborted is completed. As in Kafka, clients cannot write to these
+topics, but what is in them is a format of its own.
+
 What a cluster cannot do yet:
 
-- Each consumer group belongs to one node, which keeps its offsets. While that node is down, the group
-  stands still.
-- Transactions are refused. Idempotent producers work.
 - After a failure, leadership stays where it went. It does not return to the first node of the list, so
   leaders can gather on a few nodes.
 - Partitions cannot be moved between nodes, and a partition with no node in sync left waits for one,
@@ -63,7 +65,7 @@ What a cluster cannot do yet:
 | 2 | Consumer groups and offsets | built |
 | | Retention and compaction | built |
 | 3 | Transactions | built |
-| 4 | Replication and Raft-based metadata | in progress: metadata is shared through Raft and partitions are replicated; groups and transactions are not yet |
+| 4 | Replication and Raft-based metadata | built, not yet compared with a cluster of Apache Kafka |
 
 Connect, Streams, MirrorMaker and tiered storage are out of scope.
 
@@ -98,8 +100,9 @@ Connect, Streams, MirrorMaker and tiered storage are out of scope.
     harness/setup.sh                 # once: downloads Apache Kafka 4.4.0 and kcat into build/ and docker
     cargo build --release
     harness/conformance.py           # same cases against both brokers, results compared
-    harness/conformance.py --target rusty-cluster   # three nodes, without the transaction cases
+    harness/conformance.py --target rusty-cluster   # three nodes
     harness/failover.py              # kills leading nodes while a producer writes, then looks for lost records
+    harness/failover.py --copy       # the same with a consumer group that copies with transactions
     harness/bench.py                 # throughput, latency, memory, CPU
 
 `tests/replication.rs` plays random histories of three nodes with crashes, power cuts and delayed messages,

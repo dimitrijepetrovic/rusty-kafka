@@ -19,6 +19,7 @@ use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::messages::join_group_response::JoinGroupResponseMember;
 use kafka_protocol::messages::{JoinGroupRequest, JoinGroupResponse, SyncGroupRequest, SyncGroupResponse};
 use kafka_protocol::protocol::StrBytes;
+use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot::{self, Receiver, Sender};
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -122,6 +123,74 @@ pub struct Group {
     initial_delay: Duration,
     /// Since when there have been no members.
     pub empty_since: Instant,
+    /// Grows when there is something new to save.
+    version: u64,
+}
+
+/// What another node needs to go on with a group without disturbing its members.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    generation: i32,
+    protocol_type: Option<String>,
+    protocol: Option<String>,
+    leader: Option<String>,
+    members: Vec<SavedMember>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct SavedMember {
+    id: String,
+    instance: Option<String>,
+    client_id: String,
+    client_host: String,
+    session_ms: u64,
+    rebalance_ms: u64,
+    #[serde(with = "hex_values")]
+    protocols: Vec<(String, Bytes)>,
+    #[serde(with = "hex")]
+    assignment: Bytes,
+}
+
+/// Bytes as text, since JSON has nothing for them.
+mod hex {
+    use bytes::Bytes;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn encode(bytes: &[u8]) -> String {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let digits = bytes.iter().flat_map(|b| [b >> 4, b & 15]);
+        digits.map(|d| char::from(DIGITS[usize::from(d)])).collect()
+    }
+
+    pub fn decode(text: &str) -> Option<Bytes> {
+        let digit = |c: u8| char::from(c).to_digit(16).map(|d| d as u8);
+        let pairs = text.as_bytes().chunks(2);
+        let bytes = pairs.map(|p| Some(digit(p[0])? << 4 | digit(*p.get(1)?)?));
+        bytes.collect::<Option<Vec<u8>>>().map(Bytes::from)
+    }
+
+    pub fn serialize<S: Serializer>(bytes: &Bytes, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Bytes, D::Error> {
+        decode(&String::deserialize(d)?).ok_or_else(|| D::Error::custom("bad hexadecimal digits"))
+    }
+}
+
+mod hex_values {
+    use bytes::Bytes;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(values: &[(String, Bytes)], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(values.iter().map(|(name, bytes)| (name, super::hex::encode(bytes))))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(String, Bytes)>, D::Error> {
+        let values = Vec::<(String, String)>::deserialize(d)?;
+        let values = values.into_iter().map(|(name, text)| Some((name, super::hex::decode(&text)?)));
+        values.collect::<Option<_>>().ok_or_else(|| D::Error::custom("bad hexadecimal digits"))
+    }
 }
 
 type Outcome<T> = Result<T, ResponseError>;
@@ -142,7 +211,77 @@ impl Group {
             sync_until: None,
             initial_delay,
             empty_since: now,
+            version: 0,
         }
+    }
+
+    /// Goes on where another node has left off.
+    pub fn restore(saved: Saved, initial_delay: Duration, now: Instant) -> Self {
+        let text = StrBytes::from_string;
+        let mut group = Self::new(initial_delay, now);
+        group.generation = saved.generation;
+        group.protocol_type = saved.protocol_type.map(text);
+        group.protocol = saved.protocol.map(text);
+        group.leader = saved.leader.map(text);
+        for m in saved.members {
+            let (id, instance) = (text(m.id), m.instance.map(text));
+            if let Some(instance) = &instance {
+                group.instances.insert(instance.clone(), id.clone());
+            }
+            let session = Duration::from_millis(m.session_ms);
+            let member = Member {
+                instance,
+                client: Client { id: text(m.client_id), host: m.client_host },
+                assignment: m.assignment,
+                session,
+                rebalance: Duration::from_millis(m.rebalance_ms),
+                protocols: m.protocols.into_iter().map(|(name, data)| (text(name), data)).collect(),
+                // It may have been in touch with the other node until just now.
+                deadline: now + session,
+                is_new: false,
+                synced: true,
+                joining: None,
+                syncing: None,
+            };
+            group.members.insert(id, member);
+        }
+        if !group.members.is_empty() {
+            group.state = State::Stable;
+        }
+        group
+    }
+
+    /// `None` in the middle of a rebalance. What was saved before still holds then.
+    pub fn save(&self) -> Option<Saved> {
+        if !matches!(self.state, State::Stable | State::Empty) {
+            return None;
+        }
+        let text = |s: &Option<StrBytes>| s.as_ref().map(|s| s.as_str().to_owned());
+        let members = self.members.iter().map(|(id, m)| SavedMember {
+            id: id.as_str().to_owned(),
+            instance: text(&m.instance),
+            client_id: m.client.id.as_str().to_owned(),
+            client_host: m.client.host.clone(),
+            session_ms: m.session.as_millis() as u64,
+            rebalance_ms: m.rebalance.as_millis() as u64,
+            protocols: m
+                .protocols
+                .iter()
+                .map(|(name, data)| (name.as_str().to_owned(), data.clone()))
+                .collect(),
+            assignment: m.assignment.clone(),
+        });
+        Some(Saved {
+            generation: self.generation,
+            protocol_type: text(&self.protocol_type),
+            protocol: text(&self.protocol),
+            leader: text(&self.leader),
+            members: members.collect(),
+        })
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     pub fn state(&self) -> State {
@@ -240,6 +379,7 @@ impl Group {
                 member.assignment = given.remove(id).unwrap_or_default();
             }
             self.state = State::Stable;
+            self.version += 1;
         }
         if self.state == State::Stable {
             for member in self.members.values_mut() {
@@ -465,6 +605,7 @@ impl Group {
             self.leader = Some(id.clone());
         }
         if self.state == State::Stable && same_topics && self.select_protocol() == self.protocol {
+            self.version += 1;
             let mut response = self.joined(&id);
             if led && version >= 9 {
                 response.skip_assignment = true;
@@ -555,6 +696,7 @@ impl Group {
         self.protocol = self.select_protocol();
         if self.members.is_empty() {
             self.state = State::Empty;
+            self.version += 1;
             self.empty_since = now;
             return;
         }
@@ -900,5 +1042,48 @@ mod tests {
         assert_eq!(subscription(&metadata(&["b", "a"])).unwrap(), ["a", "b"]);
         assert_eq!(subscription(&Bytes::from_static(&[0, 1, 0x7f, 0xff, 0xff, 0xff, 0, 1])), None);
         assert_eq!(subscription(&Bytes::from_static(&[0, 1, 0, 0, 0, 1, 0xff, 0xff])), None);
+    }
+
+    #[test]
+    fn a_restored_group_goes_on_as_if_nothing_had_happened() {
+        let (mut f, a, b) = Fixture::pair();
+        let version = f.group.version();
+        let saved = f.group.save().unwrap();
+        let text = serde_json::to_string(&saved).unwrap();
+        let saved: Saved = serde_json::from_str(&text).unwrap();
+        f.now += SESSION * 10;
+        f.group = Group::restore(saved.clone(), Duration::ZERO, f.now);
+        assert_eq!(f.group.save(), Some(saved));
+        assert_eq!((f.beat(&a), f.beat(&b)), (Ok(()), Ok(())));
+        assert_eq!(f.sync(&b, &[]).try_recv().unwrap().assignment, "p1");
+        assert!(f.group.is_subscribed("t") && !f.group.is_subscribed("u"));
+
+        // Somebody new starts a rebalance, in which nothing can be saved.
+        let (c, mut rx) = f.join_new(&["range"]);
+        assert_eq!(f.beat(&a), Err(ResponseError::RebalanceInProgress));
+        assert_eq!(f.group.save(), None);
+        let _waiting = (f.join(&request(&a, &["range"])), f.join(&request(&b, &["range"])));
+        assert_eq!(rx.try_recv().unwrap().generation_id, 3);
+        assert_eq!(f.group.save(), None);
+        f.sync(&a, &[(&a, "x"), (&c, "y")]).try_recv().unwrap();
+        assert!(f.group.save().is_some() && f.group.version() != version);
+
+        // Those that do not come back are missed after their session.
+        let mut g =
+            Fixture { group: Group::restore(f.group.save().unwrap(), Duration::ZERO, f.now), now: f.now };
+        g.pass(SESSION + Duration::from_secs(1));
+        assert_eq!(g.beat(&a), Err(ResponseError::UnknownMemberId));
+        let version = g.group.version();
+        g.pass(SESSION * 10);
+        assert_eq!((g.group.state, g.group.version()), (State::Empty, version));
+        let empty = Group::restore(g.group.save().unwrap(), Duration::ZERO, g.now);
+        assert_eq!((empty.state, empty.generation), (State::Empty, g.group.generation));
+    }
+
+    #[test]
+    fn bytes_survive_as_text() {
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(hex::decode(&hex::encode(&all)).unwrap(), all);
+        assert_eq!((hex::decode("0"), hex::decode("0g")), (None, None));
     }
 }

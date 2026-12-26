@@ -75,10 +75,15 @@ impl Topic {
 
     /// A partition that this node leads.
     pub fn partition(&self, index: i32) -> Result<&Arc<Partition>, ResponseError> {
-        let log = usize::try_from(index).ok().and_then(|i| self.logs.get(i));
-        let log = log.ok_or(ResponseError::UnknownTopicOrPartition)?.as_ref();
+        let log = self.replica(index)?;
         let leads = self.placement(index).is_none_or(|p| p.leader == self.me);
-        log.filter(|_| leads).ok_or(ResponseError::NotLeaderOrFollower)
+        if leads { Ok(log) } else { Err(ResponseError::NotLeaderOrFollower) }
+    }
+
+    /// Also if this node just follows.
+    pub fn replica(&self, index: i32) -> Result<&Arc<Partition>, ResponseError> {
+        let log = usize::try_from(index).ok().and_then(|i| self.logs.get(i));
+        log.ok_or(ResponseError::UnknownTopicOrPartition)?.as_ref().ok_or(ResponseError::NotLeaderOrFollower)
     }
 
     /// The partitions on this node, as leader or follower.
@@ -339,11 +344,9 @@ impl Catalog {
         self.member.as_ref().map(|m| &m.proposals)
     }
 
-    /// The node that looks after a consumer group. It is always the same one, since
-    /// what it knows about the group is not replicated.
-    pub fn coordinator(&self, group: &str) -> Option<NodeId> {
-        let nodes = &self.member.as_ref()?.nodes;
-        Some(nodes[crc32c::crc32c(group.as_bytes()) as usize % nodes.len()])
+    /// How many nodes the cluster has, whether they are up or not.
+    pub(crate) fn nodes(&self) -> usize {
+        self.member.as_ref().map_or(1, |m| m.nodes.len())
     }
 
     /// Makes this broker known to the cluster. Afterwards, this node knows

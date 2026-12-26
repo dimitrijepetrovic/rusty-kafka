@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes};
 use common::*;
 use kafka_protocol::ResponseError;
 use kafka_protocol::messages::add_partitions_to_txn_request::{
@@ -17,7 +17,6 @@ use kafka_protocol::messages::delete_topics_request::DeleteTopicState;
 use kafka_protocol::messages::describe_configs_request::DescribeConfigsResource;
 use kafka_protocol::messages::describe_producers_request::TopicRequest;
 use kafka_protocol::messages::incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
-use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
 use kafka_protocol::messages::leave_group_request::MemberIdentity;
 use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
 use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
@@ -35,8 +34,8 @@ use kafka_protocol::messages::txn_offset_commit_request::{
     TxnOffsetCommitRequestPartition, TxnOffsetCommitRequestTopic,
 };
 use kafka_protocol::messages::*;
-use kafka_protocol::protocol::{Decodable, StrBytes};
-use kafka_protocol::records::{Compression, RecordBatchDecoder, RecordBatchEncoder, RecordEncodeOptions};
+use kafka_protocol::protocol::Decodable;
+use kafka_protocol::records::RecordBatchDecoder;
 use rusty_kafka::catalog::Catalog;
 use rusty_kafka::config::SETTINGS;
 use rusty_kafka::handlers::APIS;
@@ -56,7 +55,7 @@ async fn start() -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let catalog = Arc::new(Catalog::open(dir.path(), defaults()).unwrap());
-    tokio::spawn(server::serve(listener, broker(dir.path(), catalog, 1, port)));
+    tokio::spawn(server::serve(listener, broker(dir.path(), catalog, Arc::default(), 1, port)));
     Server { port, _dir: dir }
 }
 
@@ -208,7 +207,7 @@ async fn fetch_waits_for_data_or_timeout() {
     assert!(began.elapsed() >= Duration::from_millis(200));
     assert!(r.responses[0].partitions[0].records.as_ref().unwrap().is_empty());
 
-    c.send(&fetch("wait", id, 13, 0).with_max_wait_ms(20_000), 13).await;
+    c.try_send(&fetch("wait", id, 13, 0).with_max_wait_ms(20_000), 13).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     let began = Instant::now();
     Client::connect(server.port).await.call(&produce("wait", id, 13, batch("now")), 13).await;
@@ -222,7 +221,7 @@ async fn acks_zero_gets_no_response() {
     let server = start().await;
     let c = &mut Client::connect(server.port).await;
     let id = create(c, "quiet").await;
-    c.send(&produce("quiet", id, 13, batch("x")).with_acks(0), 13).await;
+    c.try_send(&produce("quiet", id, 13, batch("x")).with_acks(0), 13).await.unwrap();
     // The next response belongs to the next request; call() would fail otherwise.
     let r = c.call(&fetch("quiet", id, 13, 0), 13).await;
     assert_eq!(r.responses[0].partitions[0].high_watermark, 1);
@@ -270,18 +269,6 @@ async fn newer_clients_can_step_down() {
 fn near(key: ApiKey, v: i16) -> i16 {
     let range = versions(key);
     v.clamp(*range.start(), *range.end())
-}
-
-fn joining(group: &str, member: &StrBytes) -> JoinGroupRequest {
-    let protocol =
-        JoinGroupRequestProtocol::default().with_name(s("range")).with_metadata(Bytes::from_static(b"m"));
-    JoinGroupRequest::default()
-        .with_group_id(GroupId(s(group)))
-        .with_member_id(member.clone())
-        .with_protocol_type(s("consumer"))
-        .with_session_timeout_ms(10_000)
-        .with_rebalance_timeout_ms(300)
-        .with_protocols(vec![protocol])
 }
 
 /// Joins as a new member, which takes two requests from version 4 on.
@@ -551,21 +538,6 @@ async fn settings_can_be_altered() {
         let request = DeleteTopicsRequest::default().with_topic_names(vec![name("t")]);
         assert_eq!(c.call(&request, 1).await.responses[0].error_code, 0);
     }
-}
-
-fn transactional_batch(value: &str, producer: (ProducerId, i16), sequence: i32) -> Bytes {
-    let mut records = RecordBatchDecoder::decode(&mut batch(value)).unwrap().records;
-    // Markers have the current time too. Far from it, segments would be finished by age.
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
-    for r in &mut records {
-        r.timestamp = now.as_millis() as i64;
-        (r.transactional, r.producer_id, r.producer_epoch, r.sequence) =
-            (true, producer.0.0, producer.1, sequence);
-    }
-    let mut buf = BytesMut::new();
-    let options = RecordEncodeOptions { version: 2, compression: Compression::None };
-    RecordBatchEncoder::encode(&mut buf, &records, &options).unwrap();
-    buf.freeze()
 }
 
 /// One transaction with every version of the requests involved, which are as many

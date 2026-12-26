@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use bytes::Bytes;
 use kafka_protocol::ResponseError;
 use kafka_protocol::records::RecordBatchDecoder;
@@ -72,6 +72,8 @@ static READ_BUFFERS: Pool = Pool::new(64 * 1024 * 1024);
 const RETRY_WINDOW: usize = 5;
 /// Forget producers idle for this long (Kafka's `producer.id.expiration.ms`).
 const PRODUCER_EXPIRY_MS: i64 = 86_400_000;
+/// How much of a log to read at a time when passing on all of it.
+const REPLAY_BYTES: usize = 1 << 20;
 const COMPACTION_FILE: &str = "compaction.json";
 /// How long to leave a log alone after compacting it has failed.
 const COMPACTION_RETRY_MS: i64 = 600_000;
@@ -326,6 +328,8 @@ pub struct Log {
     compaction: Compaction,
     epochs: Epochs,
     role: Role,
+    /// The latest order of a coordinator for each producer, while this node leads.
+    orders: Orders<i64>,
     /// All below is confirmed. Does not count if there is no cluster.
     high_watermark: i64,
     /// Background fsync of the most recently finished segment.
@@ -415,6 +419,7 @@ impl Log {
             compaction: Compaction::default(),
             epochs: Epochs::default(),
             role: Role::Alone,
+            orders: Orders::default(),
             syncing: None,
             failed: false,
         }
@@ -590,6 +595,19 @@ impl Log {
     fn append_failed(&self, e: io::Error) -> ResponseError {
         error!("{}: append failed: {e}", self.dir.display());
         ResponseError::KafkaStorageError
+    }
+
+    /// What has to stay as it is while the coordinator is asked whether this producer
+    /// may write.
+    pub fn permit(&self, producer_id: i64) -> Result<Permit, ResponseError> {
+        let epoch = self.leads_in().ok_or(ResponseError::NotLeaderOrFollower)?;
+        Ok(Permit { epoch, order: self.orders.last(&producer_id) })
+    }
+
+    /// Whether the producer has a transaction open here that began in its current epoch.
+    pub fn is_in_transaction(&self, producer: (i64, i16)) -> bool {
+        let known = self.producers.known.get(&producer.0);
+        known.is_some_and(|p| p.epoch == producer.1 && p.open_from.is_some())
     }
 
     /// Ends the producer's transaction.
@@ -1089,6 +1107,66 @@ pub struct Appended {
     pub epoch: i32,
 }
 
+/// Orders the requests of coordinators to end transactions: which leader of the
+/// coordinator's own partition it is from, and its place among those.
+pub type Order = (i32, u64);
+
+/// The latest order for each key. Those that came late must not count any more.
+pub(crate) struct Orders<K>(HashMap<K, (Order, Instant)>, usize);
+
+/// By then, no request can still be on its way.
+const ORDERS_KEPT: Duration = Duration::from_secs(600);
+
+impl<K> Default for Orders<K> {
+    fn default() -> Self {
+        Self(HashMap::new(), 1000)
+    }
+}
+
+impl<K: std::hash::Hash + Eq> Orders<K> {
+    pub fn last(&self, key: &K) -> Option<Order> {
+        self.0.get(key).map(|known| known.0)
+    }
+
+    /// Whether nothing later has been here before.
+    pub fn admit(&mut self, key: K, order: Order) -> bool {
+        if self.last(&key).is_some_and(|last| last > order) {
+            return false;
+        }
+        let now = Instant::now();
+        if self.0.len() >= self.1 {
+            self.0.retain(|_, known| now.duration_since(known.1) < ORDERS_KEPT);
+            self.1 = (2 * self.0.len()).max(1000);
+        }
+        self.0.insert(key, (order, now));
+        true
+    }
+}
+
+/// See [`Log::permit`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Permit {
+    pub epoch: i32,
+    order: Option<Order>,
+}
+
+impl Permit {
+    /// For what has nothing to do with transactions.
+    pub(crate) fn in_epoch(epoch: i32) -> Self {
+        Self { epoch, order: None }
+    }
+}
+
+/// The end of a producer's transaction in one partition.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Ending {
+    pub producer: (i64, i16),
+    pub commit: bool,
+    /// Whether this may have been carried out before.
+    pub again: bool,
+    pub order: Order,
+}
+
 /// How far a follower has come.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Position {
@@ -1144,19 +1222,25 @@ impl Partition {
     }
 
     pub fn append(&self, records: &[u8], header: &BatchHeader) -> Result<i64, ResponseError> {
-        self.append_if(records, header, 1).map(|a| a.base_offset)
+        self.append_if(records, header, 1, None).map(|a| a.base_offset)
     }
 
-    /// Stores a batch, provided that `min_isr` nodes are in sync if there is a cluster.
+    /// Stores a batch, provided that `min_isr` nodes are in sync if there is a cluster,
+    /// and that what `permit` stands for has not changed.
     pub fn append_if(
         &self,
         records: &[u8],
         header: &BatchHeader,
         min_isr: usize,
+        permit: Option<Permit>,
     ) -> Result<Appended, ResponseError> {
         let (appended, raised) = {
             let mut log = self.log();
             let epoch = log.leads_in().ok_or(ResponseError::NotLeaderOrFollower)?;
+            if permit.is_some_and(|p| log.permit(header.producer_id) != Ok(p)) {
+                // The transaction may have ended since. The client will ask again.
+                return Err(ResponseError::NotEnoughReplicas);
+            }
             if matches!(&log.role, Role::Leader(leading) if leading.isr_len() < min_isr) {
                 return Err(ResponseError::NotEnoughReplicas);
             }
@@ -1200,6 +1284,82 @@ impl Partition {
         Ok(())
     }
 
+    /// Ends a producer's transaction as its coordinator demands. `epoch` is that of the
+    /// leader whom it means to ask, so that what others were asked cannot count here.
+    pub fn end_transaction(&self, epoch: i32, e: &Ending, now_ms: i64) -> Result<Appended, ResponseError> {
+        let (appended, raised) = {
+            let mut log = self.log();
+            if log.leads_in() != Some(epoch) {
+                return Err(ResponseError::NotLeaderOrFollower);
+            }
+            let id = e.producer.0;
+            if !log.orders.admit(id, e.order) {
+                return Err(ResponseError::TransactionCoordinatorFenced);
+            }
+            let (base_offset, confirmed) = (log.end_offset(), log.high_watermark());
+            if !e.again || log.has_open_transaction(id) {
+                log.append_marker(id, e.producer.1, e.commit, now_ms)?;
+            }
+            let appended = Appended { base_offset, end_offset: log.end_offset(), epoch };
+            (appended, log.high_watermark() > confirmed)
+        };
+        self.wake(raised);
+        Ok(appended)
+    }
+
+    /// Waits until everyone in sync has what was appended.
+    pub async fn confirmed(&self, appended: &Appended, deadline: Instant) -> Result<(), ResponseError> {
+        loop {
+            let waiter = Arc::new(Notify::new());
+            // Registered before looking, so nothing in between is missed.
+            self.notify_on_change(&waiter);
+            if self.is_confirmed(appended, 1)? {
+                return Ok(());
+            }
+            let deadline = tokio::time::Instant::from_std(deadline);
+            if tokio::time::timeout_at(deadline, waiter.notified()).await.is_err() {
+                return Err(ResponseError::RequestTimedOut);
+            }
+        }
+    }
+
+    /// Waits until all that this node has as the new leader is confirmed. Then passes
+    /// it on, one batch after the other.
+    pub async fn replay(
+        &self,
+        epoch: i32,
+        mut f: impl FnMut(&BatchHeader, &Bytes) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let (mut offset, end) = loop {
+            let waiter = Arc::new(Notify::new());
+            self.notify_on_change(&waiter);
+            {
+                let log = self.log();
+                ensure!(log.leads_in() == Some(epoch), "this node does not lead any more");
+                if log.high_watermark() >= log.end_offset() {
+                    break (log.start_offset(), log.end_offset());
+                }
+            }
+            waiter.notified().await;
+        };
+        while offset < end {
+            let plan = self.log().plan_read(offset, View::Everything).map_err(|e| anyhow!("reading: {e}"))?;
+            let Some((plan, _)) = plan else { break };
+            let records = plan.read(REPLAY_BYTES, true)?;
+            let before = offset;
+            for (pos, header) in headers(&records) {
+                if let Some(batch) =
+                    (pos + header.size <= records.len()).then(|| records.slice(pos..pos + header.size))
+                {
+                    f(&header, &batch)?;
+                    offset = header.last_offset() + 1;
+                }
+            }
+            ensure!(offset > before, "no batch at offset {before}");
+        }
+        Ok(())
+    }
+
     /// Tells those who wait that there is something new and, if `raised`, that more
     /// is confirmed.
     fn wake(&self, raised: bool) {
@@ -1230,6 +1390,7 @@ impl Partition {
                 }
                 role if placement.leader == Some(me) => {
                     *role = Role::Leader(Leading::new(me, placement, end, now));
+                    log.orders = Orders::default();
                 }
                 role => *role = Role::Follower { epoch: placement.epoch },
             }
@@ -1618,7 +1779,7 @@ fn storage_error(e: io::Error) -> ResponseError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::batch::validate;
     use bytes::BytesMut;
@@ -1627,7 +1788,7 @@ mod tests {
         Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType,
     };
 
-    fn limits(segment_bytes: u64) -> Limits {
+    pub(crate) fn limits(segment_bytes: u64) -> Limits {
         Limits { segment_bytes, segment_ms: i64::MAX }
     }
 
@@ -1823,12 +1984,12 @@ mod tests {
         assert_eq!(append(&p, &batch(&["b"], 1, Some((7, 0, 0)))).unwrap(), 1);
     }
 
-    fn led_by(leader: NodeId, epoch: i32) -> Placement {
+    pub(crate) fn led_by(leader: NodeId, epoch: i32) -> Placement {
         Placement { replicas: vec![1, 2], isr: vec![1, 2], leader: Some(leader), epoch, version: 0 }
     }
 
     /// Lets node 2 ask node 1 until there is no more news.
-    fn catch_up(leader: &Partition, follower: &Partition, epoch: i32) {
+    pub(crate) fn catch_up(leader: &Partition, follower: &Partition, epoch: i32) {
         for _ in 0..100 {
             let at = follower.position(epoch).unwrap();
             let Some(answer) = leader.serve(2, (epoch, 0), at, 1, true, Instant::now()).unwrap() else {
@@ -1947,7 +2108,7 @@ mod tests {
         let p = Partition::new(Log::create(&tmp.path().join("t"), limits(1 << 20)).unwrap());
         p.assign(1, &led_by(1, 0), Instant::now());
         let b = batch(&["a"], 0, None);
-        let appended = p.append_if(&b, &validate(&b, usize::MAX, i64::MAX / 2).unwrap(), 1).unwrap();
+        let appended = p.append_if(&b, &validate(&b, usize::MAX, i64::MAX / 2).unwrap(), 1, None).unwrap();
         assert_eq!(p.is_confirmed(&appended, 1), Ok(false));
         p.assign(1, &led_by(2, 1), Instant::now());
         assert_eq!(p.is_confirmed(&appended, 1), Err(ResponseError::NotLeaderOrFollower));
@@ -2597,5 +2758,95 @@ mod tests {
                 offset = header.last_offset() + 1;
             }
         }
+    }
+
+    fn ending(commit: bool, again: bool, order: Order) -> Ending {
+        Ending { producer: (7, 0), commit, again, order }
+    }
+
+    #[test]
+    fn nothing_late_gets_into_a_transaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Partition::new(Log::create(&tmp.path().join("t"), limits(1 << 20)).unwrap());
+        let lead = |epoch| {
+            p.assign(1, &Placement { isr: vec![1], ..led_by(1, epoch) }, Instant::now());
+        };
+        lead(0);
+        let write = |sequence, permit| {
+            let b = transactional(&batch(&["v"], 0, Some((7, 0, sequence))), 0);
+            p.append_if(&b, &validate(&b, usize::MAX, i64::MAX / 2).unwrap(), 1, permit)
+                .map(|a| a.base_offset)
+        };
+        let permit = || Some(p.log().permit(7).unwrap());
+        let refused = Err(ResponseError::NotEnoughReplicas);
+        let before = permit();
+        assert_eq!(write(0, before), Ok(0));
+        assert!(p.log().is_in_transaction((7, 0)));
+        assert!(!p.log().is_in_transaction((7, 1)));
+        p.end_transaction(0, &ending(true, false, (3, 5)), 0).unwrap();
+        assert!(!p.log().is_in_transaction((7, 0)));
+        assert_eq!(write(1, before), refused, "a transaction has ended since");
+        assert_eq!(write(1, permit()), Ok(2));
+
+        // What an earlier coordinator, or the same one, wanted before counts no more.
+        for order in [(3, 4), (2, 9)] {
+            let late = p.end_transaction(0, &ending(false, false, order), 0);
+            assert_eq!(late.map(|_| ()), Err(ResponseError::TransactionCoordinatorFenced));
+        }
+        assert!(p.log().is_in_transaction((7, 0)));
+        let ended = p.end_transaction(0, &ending(true, true, (3, 5)), 0).unwrap();
+        assert_eq!((ended.base_offset, ended.end_offset), (3, 4));
+        // Repeating it adds nothing.
+        let ended = p.end_transaction(0, &ending(true, true, (4, 1)), 0).unwrap();
+        assert_eq!((ended.base_offset, ended.end_offset), (4, 4));
+
+        // A new leader does not know what has ended.
+        let before = permit();
+        lead(1);
+        assert_eq!(write(2, before), refused);
+        assert_eq!(write(2, permit()), Ok(4));
+        let wrong = p.end_transaction(0, &ending(true, false, (9, 9)), 0);
+        assert_eq!(wrong.map(|_| ()), Err(ResponseError::NotLeaderOrFollower));
+        assert!(p.log().is_in_transaction((7, 0)));
+    }
+
+    #[tokio::test]
+    async fn a_new_leader_replays_only_what_is_confirmed() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let one = Partition::new(Log::create(&a.path().join("t"), limits(200)).unwrap());
+        let two = Partition::new(Log::create(&b.path().join("t"), limits(200)).unwrap());
+        one.assign(1, &led_by(1, 0), Instant::now());
+        two.assign(2, &led_by(1, 0), Instant::now());
+        for i in 0..20 {
+            append(&one, &batch(&["a", "b"], i, None)).unwrap();
+        }
+        let mut offsets = Vec::new();
+        {
+            let replay = one.replay(0, |header, batch| {
+                assert_eq!(batch.len(), header.size);
+                offsets.push(header.base_offset);
+                Ok(())
+            });
+            tokio::pin!(replay);
+            let early = tokio::time::timeout(Duration::from_millis(50), &mut replay).await;
+            assert!(early.is_err(), "the other one may not have it all");
+            catch_up(&one, &two, 0);
+            replay.await.unwrap();
+        }
+        assert_eq!(offsets, (0..20).map(|i| i * 2).collect::<Vec<_>>());
+        assert!(one.replay(1, |_, _| Ok(())).await.is_err());
+        assert!(two.replay(0, |_, _| Ok(())).await.is_err());
+    }
+
+    #[test]
+    fn old_orders_are_forgotten() {
+        let mut orders = Orders::default();
+        for i in 0..1000 {
+            assert!(orders.admit(i, (1, 1)));
+        }
+        let long_ago = Instant::now().checked_sub(ORDERS_KEPT * 2).unwrap();
+        orders.0.values_mut().take(600).for_each(|o| o.1 = long_ago);
+        assert!(orders.admit(1000, (1, 1)));
+        assert_eq!((orders.0.len(), orders.last(&1000)), (401, Some((1, 1))));
     }
 }

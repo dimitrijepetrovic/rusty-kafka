@@ -1,6 +1,6 @@
 //! One function per supported API: decoded request in, response out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -32,13 +32,16 @@ use tokio::time::{Instant, timeout_at};
 use uuid::Uuid;
 
 use crate::batch::{BatchHeader, validate, validate_keys};
+use crate::calls::Calls;
 use crate::catalog::{ApiError, ApiResult, Catalog, Topic, check_name};
 use crate::config::{CLEANUP_POLICY, Kind, Overrides, SETTINGS, TopicSettings, list};
 use crate::group::Client;
 use crate::groups::Groups;
-use crate::log::{Appended, Partition};
+use crate::log::{Appended, Partition, Permit};
 use crate::metadata::Address;
+use crate::offsets::Key;
 use crate::raft::NodeId;
+use crate::shards::is_internal;
 use crate::transactions::Transactions;
 
 /// What clients may send. Anything else is refused at the connection.
@@ -89,6 +92,8 @@ pub struct Broker {
     pub catalog: Arc<Catalog>,
     pub groups: Groups,
     pub transactions: Transactions,
+    /// How to reach the other nodes.
+    pub calls: Arc<Calls>,
     pub node_id: i32,
     pub advertised_host: String,
     pub advertised_port: u16,
@@ -141,7 +146,7 @@ impl Broker {
             RequestKind::Produce(r) => {
                 let acks = r.acks;
                 let deadline = Instant::now() + Duration::from_millis(r.timeout_ms.max(0) as u64);
-                let (mut response, pending) = block_in_place(|| self.produce(r, version));
+                let (mut response, pending) = self.produce(r, version).await;
                 confirm(&mut response, pending, deadline).await;
                 if acks == 0 {
                     let failed = response.responses.iter().flat_map(|t| &t.partition_responses);
@@ -169,18 +174,18 @@ impl Broker {
                 ResponseKind::CreatePartitions(block_in_place(|| self.create_partitions(r)))
             }
             RequestKind::InitProducerId(r) => {
-                ResponseKind::InitProducerId(block_in_place(|| self.init_producer_id(r, version)))
+                ResponseKind::InitProducerId(self.init_producer_id(r, version).await)
             }
             RequestKind::AddPartitionsToTxn(r) => {
-                ResponseKind::AddPartitionsToTxn(block_in_place(|| self.add_partitions_to_txn(r, version)))
+                ResponseKind::AddPartitionsToTxn(self.add_partitions_to_txn(r, version).await)
             }
             RequestKind::AddOffsetsToTxn(r) => {
-                ResponseKind::AddOffsetsToTxn(block_in_place(|| self.add_offsets_to_txn(r, version)))
+                ResponseKind::AddOffsetsToTxn(self.add_offsets_to_txn(r, version).await)
             }
             RequestKind::TxnOffsetCommit(r) => {
-                ResponseKind::TxnOffsetCommit(block_in_place(|| self.txn_offset_commit(r, version)))
+                ResponseKind::TxnOffsetCommit(self.txn_offset_commit(r, version).await)
             }
-            RequestKind::EndTxn(r) => ResponseKind::EndTxn(block_in_place(|| self.end_txn(r, version))),
+            RequestKind::EndTxn(r) => ResponseKind::EndTxn(self.end_txn(r, version).await),
             RequestKind::DescribeProducers(r) => ResponseKind::DescribeProducers(self.describe_producers(r)),
             RequestKind::DescribeTransactions(r) => {
                 ResponseKind::DescribeTransactions(self.describe_transactions(r))
@@ -197,18 +202,12 @@ impl Broker {
             RequestKind::SyncGroup(r) => ResponseKind::SyncGroup(self.sync_group(r).await),
             RequestKind::Heartbeat(r) => ResponseKind::Heartbeat(self.heartbeat(r)),
             RequestKind::LeaveGroup(r) => ResponseKind::LeaveGroup(self.leave_group(r, version)),
-            RequestKind::OffsetCommit(r) => {
-                ResponseKind::OffsetCommit(block_in_place(|| self.offset_commit(r, version)))
-            }
+            RequestKind::OffsetCommit(r) => ResponseKind::OffsetCommit(self.offset_commit(r, version).await),
             RequestKind::OffsetFetch(r) => ResponseKind::OffsetFetch(self.offset_fetch(r, version)),
             RequestKind::ListGroups(r) => ResponseKind::ListGroups(self.list_groups(r)),
             RequestKind::DescribeGroups(r) => ResponseKind::DescribeGroups(self.describe_groups(r, version)),
-            RequestKind::DeleteGroups(r) => {
-                ResponseKind::DeleteGroups(block_in_place(|| self.delete_groups(r)))
-            }
-            RequestKind::OffsetDelete(r) => {
-                ResponseKind::OffsetDelete(block_in_place(|| self.offset_delete(r)))
-            }
+            RequestKind::DeleteGroups(r) => ResponseKind::DeleteGroups(self.delete_groups(r).await),
+            RequestKind::OffsetDelete(r) => ResponseKind::OffsetDelete(self.offset_delete(r).await),
             _ => anyhow::bail!("API is advertised but has no handler"),
         }))
     }
@@ -223,7 +222,11 @@ impl Broker {
     }
 
     /// Also returns the batches that must reach other nodes before the answer is true.
-    pub(crate) fn produce(&self, request: ProduceRequest, version: i16) -> (ProduceResponse, Vec<Pending>) {
+    pub(crate) async fn produce(
+        &self,
+        request: ProduceRequest,
+        version: i16,
+    ) -> (ProduceResponse, Vec<Pending>) {
         let now = now_ms();
         let acks_valid = (-1..=1).contains(&request.acks);
         let topics: Vec<_> = request
@@ -233,31 +236,51 @@ impl Broker {
             .map(|t| self.lookup(t.name.is_empty(), &t.name, t.topic_id))
             .collect();
         // Transactional batches, valid or not: a client that gets an error aborts.
-        let mut batches = Vec::new();
+        let mut permits = HashMap::new();
+        let mut unknown = Vec::new();
         for (t, topic) in request.topic_data.iter().zip(&topics) {
             let Ok(topic) = topic else { continue };
-            for p in t.partition_data.iter().filter(|p| acks_valid && topic.partition(p.index).is_ok()) {
+            for p in t.partition_data.iter().filter(|_| acks_valid) {
+                let Ok(partition) = topic.partition(p.index) else { continue };
                 let header = p.records.as_ref().and_then(|r| BatchHeader::parse(r));
-                if let Some(h) = header.filter(BatchHeader::is_transactional) {
-                    batches.push(((h.producer_id, h.producer_epoch), (topic.id, p.index)));
+                let Some(h) = header.filter(BatchHeader::is_transactional) else { continue };
+                let (sender, key) = ((h.producer_id, h.producer_epoch), (topic.id, p.index));
+                let log = partition.log();
+                permits.insert(key, log.permit(h.producer_id));
+                if !log.is_in_transaction(sender) {
+                    unknown.push((sender, key));
                 }
             }
         }
-        let id = request.transactional_id.as_ref().map_or("", |id| id.as_str());
-        let slot = match batches.is_empty() {
-            true => None,
-            false if id.is_empty() => Some(Err(ResponseError::TransactionalIdAuthorizationFailed)),
-            false => Some(self.transaction_slot(id)),
-        };
-        // Older versions come after a request that adds the partitions.
-        let enlist = |slot| self.enlist(id, slot, &batches, version >= 12);
-        let transaction = slot.as_ref().map(|slot| slot.as_ref().map_err(|e| *e).and_then(enlist));
+        if !unknown.is_empty() {
+            let id = request.transactional_id.as_ref().map_or("", |id| id.as_str());
+            let keys: Vec<_> = unknown.iter().map(|b| b.1).collect();
+            // Older versions come after a request that adds the partitions.
+            let results = self.request_enlisting(id, unknown, version >= 12).await;
+            for (i, key) in keys.into_iter().enumerate() {
+                let result = results.as_ref().map_or_else(|e| Err(*e), |results| results[i]);
+                if let Err(e) = result {
+                    permits.insert(key, Err(e));
+                }
+            }
+        }
+        block_in_place(|| self.append(request, &topics, &permits, now))
+    }
 
+    /// Writes the batches of a produce request. Those of transactions need a permit.
+    fn append(
+        &self,
+        request: ProduceRequest,
+        topics: &[Result<Arc<Topic>, ResponseError>],
+        permits: &HashMap<Key, Result<Permit, ResponseError>>,
+        now: i64,
+    ) -> (ProduceResponse, Vec<Pending>) {
+        let acks_valid = (-1..=1).contains(&request.acks);
         let mut pending = Vec::new();
         let responses = request
             .topic_data
             .into_iter()
-            .zip(&topics)
+            .zip(topics)
             .enumerate()
             .map(|(i, (t, topic))| {
                 let partitions = t.partition_data.iter().enumerate().map(|(j, p)| {
@@ -266,18 +289,22 @@ impl Broker {
                             return Err(ResponseError::InvalidRequiredAcks);
                         }
                         let topic = topic.as_ref().map_err(|e| *e)?;
+                        if is_internal(&self.catalog, &topic.name) {
+                            return Err(ResponseError::InvalidTopicException);
+                        }
                         let partition = topic.partition(p.index)?;
                         let records = p.records.clone().unwrap_or_default();
                         let header = validate(&records, topic.settings.max_message_bytes as usize, now)?;
                         if topic.settings.compact {
                             validate_keys(&header, &records)?;
                         }
-                        if header.is_transactional() {
-                            let transaction = transaction.as_ref().expect("looked up above");
-                            let transaction = transaction.as_ref().map_err(|e| *e)?;
-                            let sender = (header.producer_id, header.producer_epoch);
-                            transaction.check(sender, (topic.id, p.index))?;
-                        }
+                        let permit = if header.is_transactional() {
+                            // Without one, this node was not yet the leader.
+                            let permit = permits.get(&(topic.id, p.index)).copied();
+                            Some(permit.unwrap_or(Err(ResponseError::NotLeaderOrFollower))?)
+                        } else {
+                            None
+                        };
                         let min_isr = match topic.placement(p.index) {
                             // More than there can be would never work.
                             Some(p) if request.acks == -1 => {
@@ -285,7 +312,7 @@ impl Broker {
                             }
                             _ => 1,
                         };
-                        let appended = partition.append_if(&records, &header, min_isr)?;
+                        let appended = partition.append_if(&records, &header, min_isr, permit)?;
                         if request.acks == -1 && partition.is_confirmed(&appended, min_isr) != Ok(true) {
                             let partition = Arc::clone(partition);
                             pending.push(Pending { place: (i, j), partition, appended, min_isr });
@@ -441,7 +468,7 @@ impl Broker {
             return Ok(topic);
         }
         check_name(name).map_err(|e| e.0)?;
-        if !(allowed && self.auto_create_topics) {
+        if !(allowed && self.auto_create_topics) || is_internal(&self.catalog, name) {
             return Err(ResponseError::UnknownTopicOrPartition);
         }
         let defaults = &self.catalog.defaults;
@@ -482,6 +509,7 @@ impl Broker {
         MetadataResponseTopic::default()
             .with_name(Some(TopicName(string(&topic.name))))
             .with_topic_id(topic.id)
+            .with_is_internal(is_internal(&self.catalog, &topic.name))
             .with_partitions(partitions)
     }
 
@@ -512,11 +540,21 @@ impl Broker {
         CreateTopicsResponse::default().with_topics(topics.collect())
     }
 
+    /// Refuses changes to the topics in which the brokers keep what they must not forget.
+    fn check_changeable(&self, topic: &str) -> ApiResult<()> {
+        if !is_internal(&self.catalog, topic) {
+            return Ok(());
+        }
+        let message = format!("Only the brokers themselves may create or change the topic '{topic}'.");
+        Err(ApiError(ResponseError::InvalidTopicException, message))
+    }
+
     fn create_topic(
         &self,
         t: &CreatableTopic,
         dry_run: bool,
     ) -> ApiResult<(Uuid, i32, usize, Overrides, TopicSettings)> {
+        self.check_changeable(&t.name)?;
         let mut partitions = t.num_partitions;
         let mut replication = match t.replication_factor {
             -1 => self.catalog.defaults.replication,
@@ -587,8 +625,12 @@ impl Broker {
             let result = self
                 .lookup(name.is_none(), name.as_deref().map_or("", |n| n.as_str()), id)
                 .map_err(|e| ApiError(e, e.to_string()))
-                .and_then(|topic| self.catalog.delete(&topic).map(|()| topic))
-                .inspect(|topic| self.groups.forget_topic(topic.id));
+                .and_then(|topic| {
+                    self.check_changeable(&topic.name)?;
+                    self.catalog.delete(&topic)?;
+                    self.groups.forget_topics(&self.catalog);
+                    Ok(topic)
+                });
             match result {
                 Ok(topic) => DeletableTopicResult::default()
                     .with_name(Some(TopicName(string(&topic.name))))
@@ -607,7 +649,8 @@ impl Broker {
         let results = request.topics.into_iter().map(|t| {
             let replicas = t.assignments.iter().flatten().map(|a| a.broker_ids.as_slice());
             let result = self
-                .assignment(replicas)
+                .check_changeable(&t.name)
+                .and_then(|()| self.assignment(replicas))
                 .and_then(|nodes| self.catalog.grow(&t.name, t.count, nodes, request.validate_only));
             let response = CreatePartitionsTopicResult::default().with_name(t.name);
             match result {
@@ -623,11 +666,9 @@ impl Broker {
     fn alter_configs(&self, request: IncrementalAlterConfigsRequest) -> IncrementalAlterConfigsResponse {
         let responses = request.resources.into_iter().map(|r| {
             let result = if r.resource_type == TOPIC_RESOURCE {
-                self.catalog.alter(
-                    &r.resource_name,
-                    |overrides, now| change_settings(&r.configs, overrides, now),
-                    request.validate_only,
-                )
+                let change = |overrides: &mut _, now: &_| change_settings(&r.configs, overrides, now);
+                self.check_changeable(&r.resource_name)
+                    .and_then(|()| self.catalog.alter(&r.resource_name, change, request.validate_only))
             } else {
                 Err(ApiError(ResponseError::InvalidRequest, "Only topic settings can be changed.".into()))
             };

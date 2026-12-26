@@ -130,6 +130,7 @@ async fn main() -> anyhow::Result<()> {
         },
     };
     let mut cluster = JoinSet::new();
+    let mut calls = Arc::default();
     let catalog = if let Some(nodes) = &args.cluster {
         let (id, nodes) = (args.node_id, nodes.clone());
         let Some(own) = nodes.get(&id) else { bail!("--cluster has no node {id}, which this is") };
@@ -137,7 +138,9 @@ async fn main() -> anyhow::Result<()> {
         let listener = TcpListener::bind(own).await.with_context(|| format!("binding {own}"))?;
         let catalog = Arc::new(Catalog::open_member(&args.data_dir, defaults, id, nodes.keys().copied())?);
         let config = cluster::Config { id, nodes, tick: Duration::from_millis(100) };
-        cluster.spawn(Cluster::open(&args.data_dir, config, Arc::clone(&catalog))?.run(listener));
+        let member = Cluster::open(&args.data_dir, config, Arc::clone(&catalog))?;
+        calls = member.calls();
+        cluster.spawn(member.run(listener));
         tokio::select! {
             () = catalog.join(address.clone()) => {}
             e = failure(&mut cluster) => return Err(e),
@@ -155,10 +158,12 @@ async fn main() -> anyhow::Result<()> {
         offsets_retention: Duration::from_secs(60 * u64::from(args.offsets_retention_minutes)),
     };
     let groups = Groups::open(&args.data_dir, settings, &catalog)?;
+    let transactions = Transactions::open(&args.data_dir, &catalog, &groups)?;
     let broker = Arc::new(Broker {
         catalog,
         groups,
-        transactions: Transactions::open(&args.data_dir)?,
+        transactions,
+        calls,
         node_id: args.node_id,
         advertised_host: address.host,
         advertised_port,

@@ -767,10 +767,6 @@ def attempt(name, target, fn):
 def run(name, selected, workers):
     """Cases use their own topics, so they run concurrently, except those that kill the broker."""
     target = {**TARGETS, **EXTRA_TARGETS}[name]()
-    skipped = [c.__name__ for c in selected if c.__name__.startswith(target.not_applicable)]
-    if skipped:
-        print(f"== {name}: NOT APPLICABLE, not run: {', '.join(skipped)}", flush=True)
-        selected = [c for c in selected if c.__name__ not in skipped]
     print(f"== {name}: started in {target.start():.2f}s", flush=True)
     try:
         shared = [c for c in selected if not c.__name__.startswith("zz_")]

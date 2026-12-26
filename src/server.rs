@@ -21,9 +21,11 @@ pub(crate) const MAX_REQUEST: usize = 100 * 1024 * 1024;
 
 /// Accepts connections, and looks after groups, transactions and logs, until the task is dropped.
 pub async fn serve(listener: TcpListener, broker: Arc<Broker>) {
-    tokio::task::block_in_place(|| broker.resume_transactions());
+    broker.calls.answer_with(&broker);
+    broker.resume_transactions().await;
     tokio::select! {
         () = accept(listener, &broker) => {}
+        () = broker.run_takeovers() => {}
         () = broker.run_group_timers() => {}
         () = broker.run_transaction_timeouts() => {}
         () = broker.run_upkeep() => {}

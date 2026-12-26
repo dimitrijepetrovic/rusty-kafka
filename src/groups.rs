@@ -1,11 +1,15 @@
 //! The group coordinator: all groups, their timers and offsets, and the APIs for them.
 //!
-//! Offsets survive a restart but memberships do not. Members are then told that
-//! they are unknown, join again, and continue from the committed offsets.
+//! In a cluster, the node that leads a group's partition of an internal topic looks
+//! after it. The next leader knows the members and their offsets from there, so that
+//! they can go on as if nothing had happened.
+//!
+//! On a single node, offsets survive a restart but memberships do not. Members are
+//! then told that they are unknown, join again, and continue from the committed offsets.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 use kafka_protocol::ResponseError;
@@ -26,16 +30,23 @@ use kafka_protocol::messages::offset_fetch_response::{
 };
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::StrBytes;
-use tokio::sync::Notify;
-use tokio::task::block_in_place;
+use tokio::sync::{Notify, oneshot};
+use tokio::task::{JoinSet, block_in_place};
 use tokio::time::{Instant, sleep_until};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::catalog::{Catalog, Topic};
-use crate::group::{Client, Group, State, join_error, sync_error};
+use crate::catalog::{ApiError, Catalog, Topic};
+use crate::config::CLEANUP_POLICY;
+use crate::group::{Client, Group, Saved, State, join_error, sync_error};
 use crate::handlers::{Broker, code, now_ms, string};
-use crate::offsets::{Committed, Key, Offsets};
+use crate::log::{Order, Orders};
+use crate::offsets::{self, Committed, Key, Memory, Name, Value};
+use crate::raft::NodeId;
+use crate::shards::{
+    Content, GROUPS_TOPIC, Guard, PARTITIONS, Shard, Shards, TRANSACTIONS_TOPIC, Takeover, node_for,
+};
+use crate::store::{Change, Store, Ticket};
 
 /// Kafka's `group.min.session.timeout.ms` and `group.max.session.timeout.ms`.
 const SESSION_TIMEOUT_MS: std::ops::RangeInclusive<i32> = 6_000..=1_800_000;
@@ -56,64 +67,190 @@ pub struct Settings {
 
 pub struct Groups {
     settings: Settings,
-    /// One lock for everything: a commit must not slip past a rebalance, and
-    /// no operation takes long.
-    inner: Mutex<Inner>,
-    /// Signalled when `Inner::wake_at` becomes earlier.
+    shards: Shards<Inner>,
+    /// Signalled when some `Inner::wake_at` becomes earlier.
     rescheduled: Notify,
 }
 
+/// One lock for all of it: a commit must not slip past a rebalance, and no operation
+/// takes long.
 struct Inner {
     /// Groups that have, or recently had, members.
     live: HashMap<String, Group>,
-    offsets: Offsets,
-    /// Offsets in open transactions: by group, then by transactional id.
-    pending: HashMap<String, HashMap<String, BTreeSet<Key>>>,
+    store: Store<Memory>,
+    /// The version of each group in `live` that has been written down, if not 0.
+    saved: HashMap<String, u64>,
+    /// By group and transactional id.
+    orders: Orders<(String, String)>,
     wake_at: Option<Instant>,
     opened: Instant,
 }
 
+impl Content for Inner {
+    fn settle(&mut self) -> bool {
+        self.store.settle()
+    }
+}
+
 impl Groups {
     pub fn open(dir: &Path, settings: Settings, catalog: &Catalog) -> anyhow::Result<Self> {
-        let offsets = Offsets::open(dir, |id| catalog.by_id(id).is_some())?;
-        info!("loaded the offsets of {} groups", offsets.groups().len());
-        let inner = Inner {
-            live: HashMap::new(),
-            offsets,
-            pending: HashMap::new(),
-            wake_at: None,
-            opened: Instant::now(),
-        };
-        Ok(Self { settings, inner: Mutex::new(inner), rescheduled: Notify::new() })
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().expect("groups lock")
+        let mut single = None;
+        if !catalog.is_member() {
+            let mut inner = Inner::new(Store::open(dir, offsets::FILE)?, settings);
+            inner.forget_topics(catalog);
+            info!("loaded the offsets of {} groups", inner.store.table().offsets.len());
+            single = Some(inner);
+        }
+        Ok(Self { settings, shards: Shards::new(GROUPS_TOPIC, single), rescheduled: Notify::new() })
     }
 
     /// Runs `f` on a group and makes sure that its next deadline is not missed.
     /// `None` if there is no such group and `create` is false.
-    fn with<T>(&self, id: &str, create: bool, f: impl FnOnce(&mut Group, Instant) -> T) -> Option<T> {
-        let mut inner = self.lock();
+    fn with<T>(
+        &self,
+        shard: &Shard<Inner>,
+        id: &str,
+        create: bool,
+        f: impl FnOnce(&mut Group, Instant) -> T,
+    ) -> Result<Option<T>, ResponseError> {
+        let mut inner = shard.lock()?;
         // Read under the lock, so that groups see time moving forward only.
         let now = Instant::now();
         if create && !inner.live.contains_key(id) {
             inner.live.insert(id.to_owned(), Group::new(self.settings.initial_rebalance_delay, now));
         }
-        let group = inner.live.get_mut(id)?;
+        let Some(group) = inner.live.get_mut(id) else { return Ok(None) };
         let result = f(group, now);
         let next = group.next_deadline();
         if next.is_some_and(|t| inner.wake_at.is_none_or(|w| t < w)) {
             inner.wake_at = next;
             self.rescheduled.notify_one();
         }
-        Some(result)
+        inner.try_save(id);
+        Ok(Some(result))
+    }
+
+    /// Takes over what an earlier version kept with the transaction.
+    pub(crate) fn adopt(
+        &self,
+        transaction: &str,
+        offsets: BTreeMap<String, Vec<(Key, Committed)>>,
+    ) -> anyhow::Result<()> {
+        for shard in self.shards.all() {
+            let mut inner = shard.lock()?;
+            for (group, offsets) in &offsets {
+                inner.store.append(pending(group, transaction, offsets.clone()))?;
+            }
+            inner.store.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Forgets the offsets of topics that were deleted.
+    pub(crate) fn forget_topics(&self, catalog: &Catalog) {
+        for shard in self.shards.all() {
+            if let Ok(mut inner) = shard.lock() {
+                inner.forget_topics(catalog);
+            }
+        }
+    }
+
+    /// Finds out what this node has to load now. See [`Groups::load`].
+    pub(crate) fn refresh(&self, catalog: &Catalog) -> Vec<Takeover> {
+        self.shards.refresh(catalog)
+    }
+
+    /// Goes on where another node has left off. `false` if that did not work.
+    pub(crate) async fn load(&self, t: Takeover) -> bool {
+        let store = Store::load(t.partition, t.epoch, t.min_isr).await;
+        if let Err(e) = &store {
+            warn!("loading partition {} of the consumer groups: {e:#}", t.index);
+        }
+        let inner = store.map(|store| Inner::new(store, self.settings)).ok();
+        let done = inner.is_some();
+        self.shards.loaded(t.index, t.epoch, inner);
+        self.rescheduled.notify_one();
+        done
+    }
+
+    pub fn sync(&self) {
+        for shard in self.shards.all() {
+            if let Ok(inner) = shard.lock()
+                && let Err(e) = inner.store.sync()
+            {
+                error!("syncing the committed offsets: {e}");
+            }
+        }
+    }
+}
+
+impl Inner {
+    fn new(store: Store<Memory>, settings: Settings) -> Self {
+        let now = Instant::now();
+        let saved = store.table().members.iter();
+        let restore = |saved: &Saved| Group::restore(saved.clone(), settings.initial_rebalance_delay, now);
+        let live: HashMap<_, _> = saved.map(|(id, saved)| (id.clone(), restore(saved))).collect();
+        let wake_at = live.values().filter_map(Group::next_deadline).min();
+        Self { live, store, saved: HashMap::new(), orders: Orders::default(), wake_at, opened: now }
+    }
+
+    fn tick(&mut self, now: Instant) {
+        self.wake_at = None;
+        let mut changed = Vec::new();
+        for (id, group) in &mut self.live {
+            if group.next_deadline().is_some_and(|t| t <= now) {
+                group.tick(now);
+                changed.push(id.clone());
+            }
+            self.wake_at = self.wake_at.into_iter().chain(group.next_deadline()).min();
+        }
+        changed.iter().for_each(|id| self.try_save(id));
+    }
+
+    /// Writes down who is in a group, for the case that another node has to go on.
+    /// `false` if there is something new that cannot be saved right now.
+    fn save(&mut self, id: &str) -> Result<bool, ResponseError> {
+        let Some(group) = self.live.get(id).filter(|_| self.store.is_replicated()) else { return Ok(true) };
+        let version = group.version();
+        if self.saved.get(id).copied().unwrap_or(0) == version {
+            return Ok(true);
+        }
+        let Some(saved) = group.save() else { return Ok(false) };
+        let change = vec![(Name::Members(id.to_owned()), Some(Value::Members(saved)))];
+        block_in_place(|| self.store.append(change))?;
+        self.saved.insert(id.to_owned(), version);
+        Ok(true)
+    }
+
+    /// Like `save`, but leaves it to later if that is not possible. Members get to
+    /// know a new generation only after it was saved; see [`confirmed`].
+    fn try_save(&mut self, id: &str) {
+        if let Err(e) = self.save(id) {
+            warn!("saving the members of group {id}: {e}");
+        }
+    }
+
+    fn state(&self, id: &str) -> Option<State> {
+        let live = self.live.get(id).map(Group::state);
+        live.or_else(|| self.store.table().offsets.contains_key(id).then_some(State::Empty))
+    }
+
+    /// The offsets of a group, those of open transactions excluded.
+    fn offsets(&self, id: &str) -> Option<&BTreeMap<Key, Committed>> {
+        self.store.table().offsets.get(id)
+    }
+
+    fn forget_topics(&mut self, catalog: &Catalog) {
+        let change = self.store.table().outdated(|id| catalog.by_id(id).is_some());
+        if let Err(e) = self.store.append(change) {
+            warn!("dropping offsets of deleted topics: {e}");
+        }
     }
 
     /// Whether the sender may commit offsets for the group in a transaction.
-    pub(crate) fn check_transactional_commit(&self, r: &TxnOffsetCommitRequest) -> Result<(), ResponseError> {
+    fn check_transactional_commit(&mut self, r: &TxnOffsetCommitRequest) -> Result<(), ResponseError> {
         let generation = r.generation_id_or_member_epoch;
-        match self.lock().live.get_mut(r.group_id.as_str()) {
+        match self.live.get_mut(r.group_id.as_str()) {
             Some(g) => {
                 let instance = r.group_instance_id.as_ref();
                 g.check_transactional_commit(&r.member_id, instance, generation, Instant::now())
@@ -123,88 +260,20 @@ impl Groups {
         }
     }
 
-    /// Notes that a transaction will commit these offsets unless it is aborted.
-    pub(crate) fn add_pending(&self, transaction: &str, group: &str, keys: impl Iterator<Item = Key>) {
-        let mut inner = self.lock();
-        let group = inner.pending.entry(group.to_owned()).or_default();
-        group.entry(transaction.to_owned()).or_default().extend(keys);
-    }
-
-    /// Commits or drops a transaction's offsets. `done` runs before anyone can see
-    /// the result, or change it.
-    pub(crate) fn end_transaction(
-        &self,
-        transaction: &str,
-        offsets: BTreeMap<String, Vec<(Key, Committed)>>,
-        commit: bool,
-        done: impl FnOnce() -> Result<(), ResponseError>,
-    ) -> Result<(), ResponseError> {
-        if offsets.is_empty() {
-            return done();
-        }
-        let mut inner = self.lock();
-        let groups: Vec<_> = offsets.keys().cloned().collect();
-        for (group, mut offsets) in offsets.into_iter().filter(|_| commit) {
-            // Somebody may have committed outside of the transaction since.
-            let known = inner.offsets.groups().get(&group);
-            offsets.retain(|(key, new)| known.and_then(|k| k.get(key)).is_none_or(|k| k.time <= new.time));
-            inner.offsets.commit(&group, offsets).map_err(|e| {
-                error!("storing offsets of group {group}: {e:#}");
-                ResponseError::CoordinatorNotAvailable
-            })?;
-        }
-        done()?;
-        for group in groups {
-            if let Some(pending) = inner.pending.get_mut(&group) {
-                pending.remove(transaction);
-                if pending.is_empty() {
-                    inner.pending.remove(&group);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn forget_topic(&self, id: Uuid) {
-        self.lock().offsets.forget_topic(id);
-    }
-
-    pub fn sync(&self) {
-        if let Err(e) = self.lock().offsets.sync() {
-            error!("syncing the committed offsets: {e}");
-        }
-    }
-}
-
-impl Inner {
-    fn tick(&mut self, now: Instant) {
-        self.wake_at = None;
-        for group in self.live.values_mut() {
-            if group.next_deadline().is_some_and(|t| t <= now) {
-                group.tick(now);
-            }
-            self.wake_at = self.wake_at.into_iter().chain(group.next_deadline()).min();
-        }
-    }
-
-    fn state(&self, id: &str) -> Option<State> {
-        let live = self.live.get(id).map(Group::state);
-        live.or_else(|| self.offsets.groups().contains_key(id).then_some(State::Empty))
-    }
-
     /// Drops offsets of deleted topics and those that nobody has used for `retention`, then unused groups.
     fn expire(&mut self, now: Instant, now_ms: i64, retention: Duration, catalog: &Catalog) {
+        self.forget_topics(catalog);
         let mut dead = Vec::new();
-        for (id, offsets) in self.offsets.groups() {
+        for (id, offsets) in &self.store.table().offsets {
             let group = self.live.get(id);
             let has_members = group.is_some_and(|g| !g.members().is_empty());
             // After a restart it is unknown for how long there were no members.
             let idle = now.saturating_duration_since(group.map_or(self.opened, |g| g.empty_since));
-            let expired = |topic: Uuid, c: &Committed| {
+            let expired = |key: &Key, c: &Committed| {
                 let old = now_ms - c.time >= retention.as_millis() as i64;
                 if has_members {
                     let subscribed = || {
-                        let topic = catalog.by_id(topic);
+                        let topic = catalog.by_id(key.0);
                         topic.is_some_and(|t| group.is_some_and(|g| g.is_subscribed(&t.name)))
                     };
                     c.expires.map_or(old, |t| t <= now_ms) && !subscribed()
@@ -212,24 +281,72 @@ impl Inner {
                     c.expires.map_or(old && idle >= retention, |t| t <= now_ms)
                 }
             };
-            let keys: Vec<Key> = offsets
-                .iter()
-                .filter(|(k, c)| catalog.by_id(k.0).is_none() || expired(k.0, c))
-                .map(|(k, _)| *k)
-                .collect();
+            // Someone may be committing a new one just now.
+            let renewed = |key: &Key| {
+                let name = Name::Offset(id.clone(), *key);
+                self.store.unconfirmed().any(|(changed, _)| *changed == name)
+            };
+            let keys = offsets.iter().filter(|(k, c)| expired(k, c) && !renewed(k)).map(|(k, _)| *k);
+            let keys: Vec<Key> = keys.collect();
             if !keys.is_empty() {
                 dead.push((id.clone(), keys));
             }
         }
         for (id, keys) in dead {
             info!("dropping {} expired offsets of group {id}", keys.len());
-            if let Err(e) = self.offsets.delete(&id, keys) {
-                error!("dropping expired offsets of group {id}: {e:#}");
+            if let Err(e) = self.store.append(offsets::delete(&id, keys)) {
+                warn!("dropping expired offsets of group {id}: {e}");
             }
         }
-        let offsets = &self.offsets;
-        self.live.retain(|id, g| !g.unused() || offsets.groups().contains_key(id));
+        let known = &self.store.table().offsets;
+        let unused = self.live.iter().filter(|(id, g)| g.unused() && !known.contains_key(*id));
+        for id in unused.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+            let change = self.forget_members(&id);
+            match self.store.append(change) {
+                Ok(_) => self.remove(&id),
+                Err(e) => warn!("dropping the unused group {id}: {e}"),
+            }
+        }
     }
+
+    fn forget_members(&self, id: &str) -> Change<Memory> {
+        if self.store.is_replicated() { vec![(Name::Members(id.to_owned()), None)] } else { Vec::new() }
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.live.remove(id);
+        self.saved.remove(id);
+    }
+}
+
+fn pending(group: &str, transaction: &str, offsets: Vec<(Key, Committed)>) -> Change<Memory> {
+    let name = |key| Name::Pending(group.to_owned(), transaction.to_owned(), key);
+    offsets.into_iter().map(|(key, c)| (name(key), Some(Value::Committed(c)))).collect()
+}
+
+/// Waits until another node could go on with the group as it is now. With `strict`,
+/// this fails if the last generation was not saved.
+async fn confirmed(shard: &Shard<Inner>, id: &str, strict: bool) -> Result<(), ResponseError> {
+    let everything = {
+        let mut inner = shard.lock()?;
+        if !inner.save(id)? && strict {
+            return Err(ResponseError::CoordinatorNotAvailable);
+        }
+        inner.store.last()
+    };
+    everything.confirmed().await
+}
+
+/// Waits for an answer that depends on other members.
+async fn answer<T>(shard: &Shard<Inner>, receiver: Option<oneshot::Receiver<T>>) -> Result<T, ResponseError> {
+    if let Some(receiver) = receiver
+        && let Ok(answer) = receiver.await
+    {
+        return Ok(answer);
+    }
+    // The member is gone, or all groups are because another node looks after them.
+    shard.lock().map(drop)?;
+    Err(ResponseError::UnknownMemberId)
 }
 
 /// What to store for one partition of a commit request.
@@ -258,19 +375,174 @@ impl Broker {
         let groups = &self.groups;
         let mut expiry = Instant::now() + EXPIRY_INTERVAL;
         loop {
-            let wake_at = groups.lock().wake_at.map_or(expiry, |t| t.min(expiry));
+            let shards = groups.shards.all();
+            let deadlines = shards.iter().filter_map(|s| s.lock().ok()?.wake_at);
+            let wake_at = deadlines.fold(expiry, Instant::min);
             tokio::select! {
                 () = sleep_until(wake_at) => {}
                 () = groups.rescheduled.notified() => continue,
             }
             let now = Instant::now();
-            groups.lock().tick(now);
+            for mut inner in shards.iter().filter_map(|s| s.lock().ok()) {
+                inner.tick(now);
+                if now >= expiry {
+                    let retention = groups.settings.offsets_retention;
+                    block_in_place(|| inner.expire(now, now_ms(), retention, &self.catalog));
+                }
+            }
             if now >= expiry {
-                let retention = groups.settings.offsets_retention;
-                block_in_place(|| groups.lock().expire(now, now_ms(), retention, &self.catalog));
                 expiry = now + EXPIRY_INTERVAL;
             }
         }
+    }
+
+    /// Takes over groups and transactions whose partitions this node begins to lead, and
+    /// drops the others. Never returns.
+    pub(crate) async fn run_takeovers(self: &Arc<Self>) {
+        const RETRY: Duration = Duration::from_secs(1);
+        if !self.catalog.is_member() {
+            return std::future::pending().await;
+        }
+        let mut changes = self.catalog.changes();
+        let mut loading = JoinSet::new();
+        let mut retry_at = None;
+        loop {
+            changes.borrow_and_update();
+            for takeover in self.groups.refresh(&self.catalog) {
+                let broker = Arc::clone(self);
+                loading.spawn(async move { broker.groups.load(takeover).await });
+            }
+            for takeover in self.transactions.refresh(&self.catalog) {
+                let broker = Arc::clone(self);
+                loading.spawn(async move { broker.transactions.load(takeover).await });
+            }
+            block_in_place(|| self.groups.forget_topics(&self.catalog));
+            loop {
+                tokio::select! {
+                    _ = changes.changed() => break,
+                    () = sleep_until(retry_at.unwrap_or_else(Instant::now)), if retry_at.is_some() => {
+                        retry_at = None;
+                        break;
+                    }
+                    Some(result) = loading.join_next() => if !matches!(result, Ok(true)) {
+                        retry_at = Some(Instant::now() + RETRY);
+                    }
+                }
+            }
+        }
+    }
+
+    fn shard(&self, group: &str) -> Result<Arc<Shard<Inner>>, ResponseError> {
+        self.groups.shards.get(&self.catalog, group)
+    }
+
+    fn with_group<T>(
+        &self,
+        id: &str,
+        f: impl FnOnce(&mut Group, Instant) -> Result<T, ResponseError>,
+    ) -> Result<T, ResponseError> {
+        self.groups.with(&*self.shard(id)?, id, false, f)?.unwrap_or(Err(ResponseError::UnknownMemberId))
+    }
+
+    /// Notes that a transaction will commit these offsets unless it is aborted. First
+    /// has its coordinator confirm that it is open, with `enlist`.
+    pub(crate) async fn add_pending_offsets<F: Future<Output = Result<(), ResponseError>>>(
+        &self,
+        r: &TxnOffsetCommitRequest,
+        offsets: Vec<(Key, Committed)>,
+        enlist: impl Fn() -> F,
+    ) -> Result<(), ResponseError> {
+        const ATTEMPTS: usize = 5;
+        let (group, id) = (r.group_id.as_str(), r.transactional_id.as_str());
+        let key = (group.to_owned(), id.to_owned());
+        let shard = self.shard(group)?;
+        for _ in 0..ATTEMPTS {
+            let order = {
+                let mut inner = shard.lock()?;
+                inner.check_transactional_commit(r)?;
+                inner.orders.last(&key)
+            };
+            enlist().await?;
+            let ticket = {
+                let mut inner = shard.lock()?;
+                if inner.orders.last(&key) != order {
+                    // A transaction has ended meanwhile, maybe the one just confirmed.
+                    continue;
+                }
+                inner.check_transactional_commit(r)?;
+                block_in_place(|| inner.store.append(pending(group, id, offsets)))?
+            };
+            return ticket.confirmed().await;
+        }
+        Err(ResponseError::CoordinatorLoadInProgress)
+    }
+
+    /// Commits or drops a transaction's offsets. Can be repeated.
+    pub(crate) async fn end_transaction_in_group(
+        &self,
+        group: &str,
+        id: &str,
+        commit: bool,
+        order: Order,
+    ) -> Result<(), ResponseError> {
+        let shard = self.shard(group)?;
+        let key = (group.to_owned(), id.to_owned());
+        let earlier = {
+            let mut inner = shard.lock()?;
+            if !inner.orders.admit(key.clone(), order) {
+                return Err(ResponseError::TransactionCoordinatorFenced);
+            }
+            inner.store.last()
+        };
+        // From now on, no more offsets can get in. The last ones must be seen, though.
+        earlier.confirmed().await?;
+        let ticket = {
+            let mut inner = shard.lock()?;
+            if inner.orders.last(&key) != Some(order) {
+                return Err(ResponseError::TransactionCoordinatorFenced);
+            }
+            let exists = |topic| self.catalog.by_id(topic).is_some();
+            let mut change = inner.store.table().end(group, id, commit, exists);
+            change.retain(|(name, value)| {
+                let Some(Value::Committed(c)) = value else { return true };
+                !inner.store.unconfirmed().any(|(other, newer)| {
+                    other == name && matches!(newer, Some(Value::Committed(n)) if n.time > c.time)
+                })
+            });
+            block_in_place(|| inner.store.append(change))?
+        };
+        ticket.confirmed().await
+    }
+
+    /// The node that looks after a group or a transactional id.
+    pub(crate) fn node_for(&self, topic: &str, key: &str) -> Option<NodeId> {
+        if self.catalog.is_member() { node_for(&self.catalog, topic, key) } else { Some(self.node_id) }
+    }
+
+    /// The same, but makes sure that there will be one.
+    fn coordinator(&self, topic: &str, key: &str) -> Option<NodeId> {
+        if self.catalog.is_member() && self.catalog.by_name(topic).is_none() {
+            let nodes = self.catalog.nodes();
+            let replication = nodes.min(3);
+            if self.catalog.brokers().len() < replication {
+                // Later ones would not get any copies.
+                return None;
+            }
+            let settings = [
+                (CLEANUP_POLICY, "compact"),
+                ("segment.bytes", "16777216"),
+                ("min.insync.replicas", if replication > 2 { "2" } else { "1" }),
+            ];
+            let settings = settings.map(|(name, value)| (name.to_owned(), value.to_owned())).into();
+            let created = block_in_place(|| {
+                self.catalog.create(topic, PARTITIONS, replication, vec![], settings, false)
+            });
+            match created {
+                Ok(_) | Err(ApiError(ResponseError::TopicAlreadyExists, _)) => {}
+                Err(ApiError(_, message)) => warn!("creating {topic}: {message}"),
+            }
+        }
+        self.node_for(topic, key)
     }
 
     pub(crate) fn find_coordinator(
@@ -283,21 +555,18 @@ impl Broker {
         let brokers = self.brokers();
         let find = |key: &str| {
             let error = |code, message| Err((code, StrBytes::from_static_str(message)));
-            let node = match r.key_type {
-                GROUP => self.catalog.coordinator(key).unwrap_or(self.node_id),
-                TRANSACTION if self.catalog.is_member() => {
-                    let message = "Transactions do not work in a cluster yet.";
-                    return error(ResponseError::UnsupportedVersion, message);
-                }
-                TRANSACTION => self.node_id,
+            let topic = match r.key_type {
+                GROUP => GROUPS_TOPIC,
+                TRANSACTION => TRANSACTIONS_TOPIC,
                 // Share groups are not planned.
                 _ => {
                     let message = "Only group and transaction coordinators exist.";
                     return error(ResponseError::InvalidRequest, message);
                 }
             };
-            match brokers.get(&node) {
-                Some(address) => Ok((BrokerId(node), string(&address.host), address.port.into())),
+            let node = self.coordinator(topic, key);
+            match node.and_then(|node| Some((node, brokers.get(&node)?))) {
+                Some((node, address)) => Ok((BrokerId(node), string(&address.host), address.port.into())),
                 None => error(ResponseError::CoordinatorNotAvailable, "The coordinator has not started yet."),
             }
         };
@@ -344,12 +613,19 @@ impl Broker {
         } else if !SESSION_TIMEOUT_MS.contains(&r.session_timeout_ms) {
             join_error(ResponseError::InvalidSessionTimeout, id.clone())
         } else {
-            let join = |g: &mut Group, now| g.join(&r, version, client, now);
-            let answer = match self.groups.with(&r.group_id, id.is_empty(), join) {
-                Some(receiver) => receiver.await.ok(),
-                None => None,
+            let joined = async {
+                let shard = self.shard(&r.group_id)?;
+                let join = |g: &mut Group, now| g.join(&r, version, client, now);
+                let receiver = self.groups.with(&shard, &r.group_id, id.is_empty(), join)?;
+                let response = answer(&shard, receiver).await?;
+                if response.error_code == 0 {
+                    // It may have replaced a static member, which would be fenced if
+                    // that got lost.
+                    confirmed(&shard, &r.group_id, false).await?;
+                }
+                Ok(response)
             };
-            answer.unwrap_or_else(|| join_error(ResponseError::UnknownMemberId, id.clone()))
+            joined.await.unwrap_or_else(|e| join_error(e, id.clone()))
         };
         if version < 7 {
             // Cannot be null in these versions.
@@ -360,26 +636,28 @@ impl Broker {
 
     /// Answers once the leader has assigned the partitions.
     pub(crate) async fn sync_group(&self, r: SyncGroupRequest) -> SyncGroupResponse {
-        let answer = match self.groups.with(&r.group_id, false, |g, now| g.sync(&r, now)) {
-            Some(receiver) => receiver.await.ok(),
-            None => None,
+        let synced = async {
+            let shard = self.shard(&r.group_id)?;
+            let receiver = self.groups.with(&shard, &r.group_id, false, |g, now| g.sync(&r, now))?;
+            let response = answer(&shard, receiver).await?;
+            if response.error_code == 0 {
+                confirmed(&shard, &r.group_id, true).await?;
+            }
+            Ok(response)
         };
-        answer.unwrap_or_else(|| sync_error(ResponseError::UnknownMemberId))
+        synced.await.unwrap_or_else(sync_error)
     }
 
     pub(crate) fn heartbeat(&self, r: HeartbeatRequest) -> HeartbeatResponse {
         let beat = |g: &mut Group, now| {
             g.heartbeat(&r.member_id, r.group_instance_id.as_ref(), r.generation_id, now)
         };
-        let result = self.groups.with(&r.group_id, false, beat);
-        HeartbeatResponse::default()
-            .with_error_code(code(&result.unwrap_or(Err(ResponseError::UnknownMemberId))))
+        HeartbeatResponse::default().with_error_code(code(&self.with_group(&r.group_id, beat)))
     }
 
     pub(crate) fn leave_group(&self, r: LeaveGroupRequest, version: i16) -> LeaveGroupResponse {
         let leave = |id: &StrBytes, instance: Option<&StrBytes>| {
-            let result = self.groups.with(&r.group_id, false, |g, now| g.leave(id, instance, now));
-            code(&result.unwrap_or(Err(ResponseError::UnknownMemberId)))
+            code(&self.with_group(&r.group_id, |g, now| g.leave(id, instance, now)))
         };
         if version < 3 {
             return LeaveGroupResponse::default().with_error_code(leave(&r.member_id, None));
@@ -393,18 +671,43 @@ impl Broker {
         LeaveGroupResponse::default().with_members(members.collect())
     }
 
-    pub(crate) fn offset_commit(&self, r: OffsetCommitRequest, version: i16) -> OffsetCommitResponse {
-        let mut inner = self.groups.lock();
+    pub(crate) async fn offset_commit(&self, r: OffsetCommitRequest, version: i16) -> OffsetCommitResponse {
+        let (mut topics, ticket) = self.start_offset_commit(r, version);
+        let stored = match ticket {
+            Ok(ticket) => ticket.confirmed().await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = stored {
+            for p in topics.iter_mut().flat_map(|t| &mut t.partitions).filter(|p| p.error_code == 0) {
+                p.error_code = e.code();
+            }
+        }
+        OffsetCommitResponse::default().with_topics(topics)
+    }
+
+    fn start_offset_commit(
+        &self,
+        r: OffsetCommitRequest,
+        version: i16,
+    ) -> (Vec<OffsetCommitResponseTopic>, Result<Ticket, ResponseError>) {
+        let shard = self.shard(&r.group_id);
+        let mut inner = shard.as_ref().map_err(|e| *e).and_then(|s| s.lock());
         let generation = r.generation_id_or_member_epoch;
-        let allowed = match inner.live.get_mut(r.group_id.as_str()) {
-            Some(g) => g.check_commit(&r.member_id, r.group_instance_id.as_ref(), generation, Instant::now()),
-            None if generation < 0 => Ok(()),
-            None => Err(ResponseError::UnknownMemberId),
+        let allowed = match &mut inner {
+            Err(e) => Err(*e),
+            Ok(inner) => match inner.live.get_mut(r.group_id.as_str()) {
+                Some(g) => {
+                    let instance = r.group_instance_id.as_ref();
+                    g.check_commit(&r.member_id, instance, generation, Instant::now())
+                }
+                None if generation < 0 => Ok(()),
+                None => Err(ResponseError::UnknownMemberId),
+            },
         };
         let time = now_ms();
         let expires = (r.retention_time_ms >= 0).then(|| time.saturating_add(r.retention_time_ms));
         let mut accepted = Vec::new();
-        let mut topics: Vec<_> = r
+        let topics: Vec<_> = r
             .topics
             .into_iter()
             .map(|t| {
@@ -434,14 +737,9 @@ impl Broker {
                     .with_partitions(partitions)
             })
             .collect();
-        if let Err(e) = inner.offsets.commit(&r.group_id, accepted) {
-            error!("storing offsets of group {}: {e:#}", r.group_id.as_str());
-            for p in topics.iter_mut().flat_map(|t| &mut t.partitions).filter(|p| p.error_code == 0) {
-                // Unlike a storage error, clients retry this one.
-                p.error_code = ResponseError::CoordinatorNotAvailable.code();
-            }
-        }
-        OffsetCommitResponse::default().with_topics(topics)
+        let change = offsets::commit(&r.group_id, accepted);
+        let ticket = inner.and_then(|mut inner| block_in_place(|| inner.store.append(change)));
+        (topics, ticket)
     }
 
     pub(crate) fn offset_fetch(&self, r: OffsetFetchRequest, version: i16) -> OffsetFetchResponse {
@@ -451,15 +749,24 @@ impl Broker {
                     topics.into_iter().map(|t| (t.name, t.topic_id, t.partition_indexes)).collect()
                 });
                 let topics = self.committed(&g.group_id, wanted, r.require_stable, version);
-                OffsetFetchResponseGroup::default().with_group_id(g.group_id).with_topics(topics)
+                OffsetFetchResponseGroup::default()
+                    .with_group_id(g.group_id)
+                    .with_error_code(code(&topics))
+                    .with_topics(topics.unwrap_or_default())
             });
             return OffsetFetchResponse::default().with_groups(groups.collect());
         }
         // Version 1 has no null. There, an empty list just means nothing.
-        let wanted = r
+        let wanted: Option<Vec<_>> = r
             .topics
             .map(|topics| topics.into_iter().map(|t| (t.name, Uuid::nil(), t.partition_indexes)).collect());
-        let topics = self.committed(&r.group_id, wanted, r.require_stable, version).into_iter().map(|t| {
+        let topics = match self.committed(&r.group_id, wanted.clone(), r.require_stable, version) {
+            Ok(topics) => topics,
+            // Before version 2, only partitions could have errors.
+            Err(e) if version < 2 => refused(wanted.unwrap_or_default(), e),
+            Err(e) => return OffsetFetchResponse::default().with_error_code(e.code()),
+        };
+        let topics = topics.into_iter().map(|t| {
             let partitions = t.partitions.into_iter().map(|p| {
                 OffsetFetchResponsePartition::default()
                     .with_partition_index(p.partition_index)
@@ -481,12 +788,13 @@ impl Broker {
         wanted: Option<Vec<(TopicName, Uuid, Vec<i32>)>>,
         stable: bool,
         version: i16,
-    ) -> Vec<OffsetFetchResponseTopics> {
+    ) -> Result<Vec<OffsetFetchResponseTopics>, ResponseError> {
         let by_id = version >= 10;
-        let inner = self.groups.lock();
-        let offsets = inner.offsets.groups().get(group);
-        let pending = inner.pending.get(group).filter(|_| stable);
-        let is_pending = |key: &Key| pending.is_some_and(|p| p.values().any(|keys| keys.contains(key)));
+        let shard = self.shard(group)?;
+        let inner = shard.lock()?;
+        let offsets = inner.offsets(group);
+        let pending = inner.store.table().pending.get(group).filter(|_| stable);
+        let is_pending = |key: &Key| pending.is_some_and(|p| p.values().any(|keys| keys.contains_key(key)));
         let wanted = wanted.unwrap_or_else(|| {
             let mut all: BTreeMap<Uuid, Vec<i32>> = BTreeMap::new();
             for (topic, partition) in offsets.into_iter().flat_map(BTreeMap::keys) {
@@ -526,34 +834,48 @@ impl Broker {
             let response = OffsetFetchResponseTopics::default().with_partitions(partitions.collect());
             if by_id { response.with_topic_id(id) } else { response.with_name(name) }
         });
-        topics.collect()
+        Ok(topics.collect())
     }
 
     pub(crate) fn list_groups(&self, r: ListGroupsRequest) -> ListGroupsResponse {
         let matches = |filter: &[StrBytes], value: &str| {
             filter.is_empty() || filter.iter().any(|f| f.eq_ignore_ascii_case(value))
         };
-        let inner = self.groups.lock();
-        let ids: BTreeSet<&String> = inner.live.keys().chain(inner.offsets.groups().keys()).collect();
-        let groups = ids.into_iter().filter_map(|id| {
-            let state = inner.state(id)?.name();
-            if !matches(&r.states_filter, state) || !matches(&r.types_filter, CLASSIC) {
-                return None;
-            }
-            let protocol_type = inner.live.get(id).and_then(|g| g.protocol_type.clone());
-            let group = ListedGroup::default()
-                .with_group_id(GroupId(string(id)))
-                .with_protocol_type(protocol_type.unwrap_or_default())
-                .with_group_state(StrBytes::from_static_str(state))
-                .with_group_type(StrBytes::from_static_str(CLASSIC));
-            Some(group)
-        });
-        ListGroupsResponse::default().with_groups(groups.collect())
+        if self.groups.shards.is_loading() {
+            let e = ResponseError::CoordinatorLoadInProgress;
+            return ListGroupsResponse::default().with_error_code(e.code());
+        }
+        let list = |inner: Guard<Inner>| {
+            let ids: BTreeSet<&String> =
+                inner.live.keys().chain(inner.store.table().offsets.keys()).collect();
+            let groups = ids.into_iter().filter_map(|id| {
+                let state = inner.state(id)?.name();
+                if !matches(&r.states_filter, state) || !matches(&r.types_filter, CLASSIC) {
+                    return None;
+                }
+                let protocol_type = inner.live.get(id).and_then(|g| g.protocol_type.clone());
+                let group = ListedGroup::default()
+                    .with_group_id(GroupId(string(id)))
+                    .with_protocol_type(protocol_type.unwrap_or_default())
+                    .with_group_state(StrBytes::from_static_str(state))
+                    .with_group_type(StrBytes::from_static_str(CLASSIC));
+                Some(group)
+            });
+            groups.collect::<Vec<_>>()
+        };
+        let shards = self.groups.shards.all();
+        let mut groups: Vec<_> = shards.iter().filter_map(|s| s.lock().ok()).flat_map(list).collect();
+        groups.sort_unstable_by(|a, b| a.group_id.cmp(&b.group_id));
+        ListGroupsResponse::default().with_groups(groups)
     }
 
     pub(crate) fn describe_groups(&self, r: DescribeGroupsRequest, version: i16) -> DescribeGroupsResponse {
-        let inner = self.groups.lock();
         let groups = r.groups.into_iter().map(|id| {
+            let shard = self.shard(&id);
+            let inner = match shard.as_ref().map_err(|e| *e).and_then(|s| s.lock()) {
+                Ok(inner) => inner,
+                Err(e) => return DescribedGroup::default().with_group_id(id).with_error_code(e.code()),
+            };
             let Some(state) = inner.state(&id) else {
                 let response = DescribedGroup::default().with_group_state(StrBytes::from_static_str("Dead"));
                 let response = if version >= 6 {
@@ -592,42 +914,57 @@ impl Broker {
         DescribeGroupsResponse::default().with_groups(groups.collect())
     }
 
-    pub(crate) fn delete_groups(&self, r: DeleteGroupsRequest) -> DeleteGroupsResponse {
-        let mut inner = self.groups.lock();
-        let results = r.groups_names.into_iter().map(|id| {
-            let result = match inner.state(&id) {
-                None => Err(ResponseError::GroupIdNotFound),
-                Some(State::Empty) => {
-                    let keys = inner.offsets.groups().get(id.as_str());
-                    let keys = keys.map(|o| o.keys().copied().collect()).unwrap_or_default();
-                    match inner.offsets.delete(&id, keys) {
-                        Ok(()) => {
-                            inner.live.remove(id.as_str());
-                            Ok(())
-                        }
-                        Err(e) => {
-                            error!("deleting group {}: {e:#}", id.as_str());
-                            Err(ResponseError::CoordinatorNotAvailable)
-                        }
-                    }
-                }
-                Some(_) => Err(ResponseError::NonEmptyGroup),
-            };
-            DeletableGroupResult::default().with_group_id(id).with_error_code(code(&result))
-        });
-        let results = results.collect();
+    pub(crate) async fn delete_groups(&self, r: DeleteGroupsRequest) -> DeleteGroupsResponse {
+        let mut results = Vec::new();
+        for id in r.groups_names {
+            let result = self.delete_group(&id).await;
+            results.push(DeletableGroupResult::default().with_group_id(id).with_error_code(code(&result)));
+        }
         DeleteGroupsResponse::default().with_results(results)
     }
 
-    pub(crate) fn offset_delete(&self, r: OffsetDeleteRequest) -> OffsetDeleteResponse {
-        let mut inner = self.groups.lock();
-        let refuse = |e: ResponseError| OffsetDeleteResponse::default().with_error_code(e.code());
+    async fn delete_group(&self, id: &str) -> Result<(), ResponseError> {
+        let ticket = {
+            let shard = self.shard(id)?;
+            let mut inner = shard.lock()?;
+            match inner.state(id) {
+                None => return Err(ResponseError::GroupIdNotFound),
+                Some(State::Empty) => {}
+                Some(_) => return Err(ResponseError::NonEmptyGroup),
+            }
+            let keys = inner.offsets(id).into_iter().flat_map(BTreeMap::keys).copied();
+            let mut change = offsets::delete(id, keys);
+            change.extend(inner.forget_members(id));
+            let ticket = block_in_place(|| inner.store.append(change))?;
+            inner.remove(id);
+            ticket
+        };
+        ticket.confirmed().await
+    }
+
+    pub(crate) async fn offset_delete(&self, r: OffsetDeleteRequest) -> OffsetDeleteResponse {
+        let deleted = async {
+            let (topics, ticket) = self.start_offset_delete(r)?;
+            ticket.confirmed().await.map(|()| topics)
+        };
+        match deleted.await {
+            Ok(topics) => OffsetDeleteResponse::default().with_topics(topics),
+            Err(e) => OffsetDeleteResponse::default().with_error_code(e.code()),
+        }
+    }
+
+    fn start_offset_delete(
+        &self,
+        r: OffsetDeleteRequest,
+    ) -> Result<(Vec<OffsetDeleteResponseTopic>, Ticket), ResponseError> {
+        let shard = self.shard(&r.group_id)?;
+        let mut inner = shard.lock()?;
         if inner.state(&r.group_id).is_none() {
-            return refuse(ResponseError::GroupIdNotFound);
+            return Err(ResponseError::GroupIdNotFound);
         }
         let active = inner.live.get(r.group_id.as_str()).filter(|g| !g.members().is_empty());
         if active.is_some_and(|g| g.protocol_type.as_ref().is_none_or(|t| t.as_str() != CONSUMER)) {
-            return refuse(ResponseError::NonEmptyGroup);
+            return Err(ResponseError::NonEmptyGroup);
         }
         let mut keys = Vec::new();
         let topics: Vec<_> = r
@@ -656,12 +993,24 @@ impl Broker {
                 OffsetDeleteResponseTopic::default().with_name(t.name).with_partitions(partitions)
             })
             .collect();
-        if let Err(e) = inner.offsets.delete(&r.group_id, keys) {
-            error!("deleting offsets of group {}: {e:#}", r.group_id.as_str());
-            return refuse(ResponseError::CoordinatorNotAvailable);
-        }
-        OffsetDeleteResponse::default().with_topics(topics)
+        let ticket = block_in_place(|| inner.store.append(offsets::delete(&r.group_id, keys)))?;
+        Ok((topics, ticket))
     }
+}
+
+fn refused(wanted: Vec<(TopicName, Uuid, Vec<i32>)>, e: ResponseError) -> Vec<OffsetFetchResponseTopics> {
+    let refuse = |index| {
+        OffsetFetchResponsePartitions::default()
+            .with_partition_index(index)
+            .with_committed_offset(-1)
+            .with_metadata(Some(StrBytes::default()))
+            .with_error_code(e.code())
+    };
+    let topics = wanted.into_iter().map(|(name, _, partitions)| {
+        let partitions = partitions.into_iter().map(refuse).collect();
+        OffsetFetchResponseTopics::default().with_name(name).with_partitions(partitions)
+    });
+    topics.collect()
 }
 
 #[cfg(test)]
@@ -680,21 +1029,25 @@ mod tests {
         let topic = catalog.create("t", 2, 1, vec![], Overrides::new(), false).unwrap();
         let settings = Settings { initial_rebalance_delay: Duration::ZERO, offsets_retention: HOUR };
         let groups = Groups::open(tmp.path(), settings, &catalog).unwrap();
-        let mut inner = groups.lock();
+        let shard = groups.shards.get(&catalog, "").unwrap();
+        let mut inner = shard.lock().unwrap();
         let at =
             |time, expires| Committed { offset: 1, leader_epoch: 0, metadata: String::new(), time, expires };
-        inner.offsets.commit("g", vec![((topic, 0), at(0, None)), ((topic, 1), at(HOUR_MS, None))]).unwrap();
-        inner.offsets.commit("short", vec![((topic, 0), at(0, Some(5)))]).unwrap();
+        inner
+            .store
+            .append(offsets::commit("g", vec![((topic, 0), at(0, None)), ((topic, 1), at(HOUR_MS, None))]))
+            .unwrap();
+        inner.store.append(offsets::commit("short", vec![((topic, 0), at(0, Some(5)))])).unwrap();
         let opened = inner.opened;
         inner.live.insert("unused".into(), Group::new(Duration::ZERO, opened));
 
         // Old commits, but the group may have been active until the restart.
         inner.expire(opened + HOUR / 2, HOUR_MS, HOUR, &catalog);
-        assert_eq!(inner.offsets.groups()["g"].len(), 2);
-        assert!(!inner.offsets.groups().contains_key("short") && inner.live.is_empty());
+        assert_eq!(inner.store.table().offsets["g"].len(), 2);
+        assert!(!inner.store.table().offsets.contains_key("short") && inner.live.is_empty());
         inner.expire(opened + HOUR, HOUR_MS, HOUR, &catalog);
-        assert_eq!(inner.offsets.groups()["g"].keys().collect::<Vec<_>>(), [&(topic, 1)]);
+        assert_eq!(inner.store.table().offsets["g"].keys().collect::<Vec<_>>(), [&(topic, 1)]);
         inner.expire(opened + HOUR, 2 * HOUR_MS, HOUR, &catalog);
-        assert!(inner.offsets.groups().is_empty());
+        assert!(inner.store.table().offsets.is_empty());
     }
 }

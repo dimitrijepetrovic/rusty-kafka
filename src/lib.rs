@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod calls;
 pub mod catalog;
 pub mod cluster;
 mod compact;
@@ -16,5 +17,7 @@ pub mod raft;
 pub mod replica;
 mod replication;
 pub mod server;
+mod shards;
+mod store;
 pub mod transactions;
 mod upkeep;
