@@ -23,6 +23,8 @@ KCAT_IMAGE = "edenhill/kcat:1.7.1"
 class Target:
     name = ""
     port = 0
+    # Of each node, with its share of the page cache, such as "4G". None is without a limit.
+    memory = None
 
     def __init__(self):
         self.dir = RUN / self.name
@@ -56,8 +58,13 @@ class Target:
             self.prepare()
         with open(self.dir / "broker.log", "ab") as log:
             self.began = time.monotonic()
+            limit = []
+            if self.memory:
+                # Becomes the broker, so that the process id stays the same.
+                limit = ["systemd-run", "--user", "--scope", "--quiet",
+                         "-p", f"MemoryMax={self.memory}", "-p", "MemorySwapMax=0"]
             self.proc = subprocess.Popen(
-                self.command(), stdout=log, stderr=log, env=self.env()
+                limit + self.command(), stdout=log, stderr=log, env=self.env()
             )
 
     def wait(self):
@@ -165,6 +172,14 @@ class Rusty(Target):
         ]
 
 
+class DirectRusty(Rusty):
+    name = "rusty-direct"
+    port = 19193
+
+    def command(self):
+        return super().command() + ["--direct-io", "true"]
+
+
 class RustyNode(Rusty):
     node_joins = False
 
@@ -221,6 +236,7 @@ class RedpandaNode(Target):
     # By default, it flushes to the drive before it confirms a write. The others do not.
     write_caching = "false"
     options = ()
+    others = (1, 2, 3)
 
     def __init__(self, node):
         self.name = f"{self.cluster}/{node}"
@@ -230,7 +246,7 @@ class RedpandaNode(Target):
 
     def prepare(self):
         (self.dir / "data").mkdir()
-        seeds = [dict(host=dict(address="127.0.0.1", port=self.ports + 100 + n)) for n in (1, 2, 3)]
+        seeds = [dict(host=dict(address="127.0.0.1", port=self.ports + 100 + n)) for n in self.others]
         config = dict(redpanda=dict(
             data_directory=str(self.dir / "data"),
             node_id=self.node,
@@ -245,7 +261,7 @@ class RedpandaNode(Target):
             admin=[dict(address="127.0.0.1", port=self.port + 200)],
         ))
         properties = dict(
-            default_topic_replications=3,
+            default_topic_replications=len(self.others),
             auto_create_topics_enabled=True,
             write_caching_default=self.write_caching,
             group_initial_rebalance_delay=0,
@@ -258,6 +274,13 @@ class RedpandaNode(Target):
         (self.dir / "redpanda.yaml").write_text(json.dumps(config))
         (self.dir / ".bootstrap.yaml").write_text(json.dumps(properties))
 
+    def memory_options(self):
+        if self.memory is None:
+            return ["--memory", "4G"]
+        assert self.memory == "4G", "only worked out for 4G"
+        # It keeps 1.5 GB for the system by default, but the limit is for the broker alone.
+        return ["--memory", "3800M", "--reserve-memory", "200M"]
+
     def command(self):
         lib = REDPANDA / "lib"
         return [
@@ -265,7 +288,7 @@ class RedpandaNode(Target):
             "--redpanda-cfg", str(self.dir / "redpanda.yaml"),
             # It would take all cores and all memory. These are for three nodes and the
             # clients on one machine, so the threads must not spin while they wait.
-            "--smp", "4", "--memory", "4G", "--overprovisioned", *self.options,
+            "--smp", "4", *self.memory_options(), "--overprovisioned", *self.options,
         ]
 
 
@@ -279,6 +302,21 @@ class FlushlessRedpandaNode(RedpandaNode):
     ports = 20990
     cluster = "redpanda-cluster-no-flush"
     options = ("--unsafe-bypass-fsync", "1")
+
+
+class SingleRedpanda(RedpandaNode):
+    ports = 21390
+    cluster = "redpanda"
+    others = (1,)
+
+    def __init__(self):
+        super().__init__(1)
+
+
+class SingleFlushlessRedpanda(SingleRedpanda):
+    ports = 21790
+    cluster = "redpanda-no-flush"
+    options = FlushlessRedpandaNode.options
 
 
 class Cluster:
@@ -362,6 +400,9 @@ class FlushlessRedpandaCluster(Cluster):
 
 
 TARGETS = {t.name: t for t in (Kafka, Rusty)}
+# Only for omb.py.
+MORE_TARGETS = {"rusty-direct": DirectRusty, "redpanda": SingleRedpanda,
+                "redpanda-no-flush": SingleFlushlessRedpanda}
 CLUSTERS = {t.name: t for t in (KafkaCluster, ImpatientKafkaCluster, RustyCluster, RedpandaCluster,
                                   CachingRedpandaCluster, FlushlessRedpandaCluster)}
 ALL_TARGETS = {**TARGETS, **CLUSTERS}

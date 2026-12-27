@@ -19,16 +19,16 @@ import subprocess
 import time
 
 from bench import wait_until_quiet
-from targets import CLUSTERS, RUN, KafkaCluster, KafkaNode
+from targets import ALL_TARGETS, MORE_TARGETS, RUN, Kafka, KafkaCluster, KafkaNode, Target
 
 OMB = RUN.parent / "omb"
 KEEP_FREE = 12 * 2**30
 
 DRIVER = """name: {name}
 driverClass: io.openmessaging.benchmark.driver.kafka.KafkaBenchmarkDriver
-replicationFactor: 3
+replicationFactor: {copies}
 topicConfig: |
-  min.insync.replicas=2
+  min.insync.replicas={min_copies}
   segment.bytes=67108864
   retention.bytes=268435456
 commonConfig: |
@@ -71,7 +71,9 @@ WORKLOADS = {
 
 # Those of Redpanda need harness/setup-redpanda.sh.
 OMB_TARGETS = ("kafka-cluster", "rusty-cluster", "redpanda-cluster", "redpanda-cluster-caching",
-               "redpanda-cluster-no-flush")
+               "redpanda-cluster-no-flush",
+               # Single nodes.
+               "kafka", "rusty", "rusty-direct", "redpanda", "redpanda-no-flush")
 
 
 class TidyKafkaNode(KafkaNode):
@@ -81,6 +83,13 @@ class TidyKafkaNode(KafkaNode):
 
 class TidyKafkaCluster(KafkaCluster):
     node = TidyKafkaNode
+
+
+class TidyKafka(Kafka):
+    settings = Kafka.settings + TidyKafkaNode.more_settings
+
+
+TIDY = {"kafka-cluster": TidyKafkaCluster, "kafka": TidyKafka}
 
 
 def free():
@@ -98,11 +107,13 @@ def finished(work):
 def measure(name, workload, keep):
     if free() < 2 * KEEP_FREE:
         raise SystemExit(f"only {free() >> 30} GB of disk space free")
-    cluster = TidyKafkaCluster() if name == "kafka-cluster" else CLUSTERS[name]()
+    cluster = {**ALL_TARGETS, **MORE_TARGETS, **TIDY}[name]()
+    nodes = getattr(cluster, "nodes", [cluster])
     work = RUN / "omb" / name
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    (work / "driver.yaml").write_text(DRIVER.format(name=name, bootstrap=cluster.bootstrap))
+    (work / "driver.yaml").write_text(DRIVER.format(
+        name=name, bootstrap=cluster.bootstrap, copies=len(nodes), min_copies=min(len(nodes), 2)))
     (work / "workload.yaml").write_text(WORKLOAD.format(name=workload, **WORKLOADS[workload]))
     classes = [str(OMB / f"{m}/target/classes") for m in ("benchmark-framework", "driver-kafka", "driver-api")]
     libraries = [str(OMB / f"{m}/target/dependency/*") for m in ("benchmark-framework", "driver-kafka")]
@@ -132,7 +143,7 @@ def measure(name, workload, keep):
         shutil.copy(work / "result", keep)
     finally:
         cluster.stop()
-        for node in cluster.nodes:
+        for node in nodes:
             shutil.rmtree(node.dir / "data", ignore_errors=True)
     mean = statistics.mean
     return {
@@ -158,7 +169,9 @@ def main():
     parser.add_argument("--workload", choices=WORKLOADS, action="append")
     parser.add_argument("--max-busy", type=float, default=0.25, help="CPU share other programs may use")
     parser.add_argument("--wait", type=float, default=0, help="minutes to wait for a quiet machine")
+    parser.add_argument("--memory", help="limit for each node, page cache included, such as 4G")
     args = parser.parse_args()
+    Target.memory = args.memory
     if not (OMB / "benchmark-framework/target/dependency").exists():
         raise SystemExit("run harness/setup-omb.sh first")
     names = args.target or list(OMB_TARGETS[:2])
