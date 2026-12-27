@@ -35,17 +35,16 @@
 //! part that has gaps, for which `compaction.json` lists it.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, IoSlice, Read, Write};
-use std::os::unix::fs::FileExt;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context, anyhow, bail, ensure};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use kafka_protocol::ResponseError;
 use kafka_protocol::records::RecordBatchDecoder;
 use serde::{Deserialize, Serialize};
@@ -56,8 +55,8 @@ use crate::batch::{self, BatchHeader, HEADER_LEN};
 use crate::catalog::replace_file;
 use crate::compact::{self, Aborted, MAX_KEYS, Newest, Rules, Source, Stopped};
 use crate::config::TopicSettings;
+use crate::disk::{BLOCK, BUFFERS, End, LogFile};
 use crate::metadata::Placement;
-use crate::pool::Pool;
 use crate::raft::NodeId;
 use crate::replica::{EpochStart, Epochs, Leading, Role};
 
@@ -65,8 +64,10 @@ use crate::replica::{EpochStart, Epochs, Leading, Role};
 /// memory per GiB of log. Lookups scan at most this much, plus one batch.
 const INDEX_INTERVAL: u64 = 16 * 1024;
 
-/// Enough for the largest fetch response, or for several ordinary ones.
-static READ_BUFFERS: Pool = Pool::new(64 * 1024 * 1024);
+/// With direct I/O, how much of the newest data all logs together keep in memory for
+/// readers that keep up. Every log gets the same share, within these limits.
+const RECENT_BYTES: usize = 128 << 20;
+const RECENT_PER_LOG: (usize, usize) = (64 << 10, 4 << 20);
 /// How many recent batches per producer can be recognised as retries. Kafka
 /// clients keep at most this many requests in flight when idempotence is on.
 const RETRY_WINDOW: usize = 5;
@@ -114,7 +115,7 @@ struct IndexEntry {
 struct Segment {
     base_offset: i64,
     path: PathBuf,
-    file: Arc<File>,
+    file: Arc<LogFile>,
     size: u64,
     index: Vec<IndexEntry>,
     /// Of the first batch; -1 if it has none.
@@ -125,14 +126,14 @@ struct Segment {
 }
 
 impl Segment {
+    /// The caller has to sync the directory.
     fn create(dir: &Path, base_offset: i64) -> io::Result<Self> {
         let path = segment_path(dir, base_offset);
-        let file = OpenOptions::new().read(true).append(true).create_new(true).open(&path)?;
-        File::open(dir)?.sync_all()?;
+        let file = LogFile::create(&path)?;
         Ok(Self::new(path, file, base_offset))
     }
 
-    fn new(path: PathBuf, file: File, base_offset: i64) -> Self {
+    fn new(path: PathBuf, file: LogFile, base_offset: i64) -> Self {
         Self {
             base_offset,
             path,
@@ -168,7 +169,7 @@ impl Segment {
         if self.max_timestamp >= 0 {
             return Ok(self.max_timestamp);
         }
-        let modified = self.file.metadata()?.modified()?;
+        let modified = self.file.file().metadata()?.modified()?;
         Ok(modified.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64))
     }
 
@@ -179,6 +180,7 @@ impl Segment {
             pos: entry.map_or(0, |e| e.pos),
             end: self.size,
             until: i64::MAX,
+            recent: Vec::new(),
         }
     }
 }
@@ -318,11 +320,72 @@ impl Producers {
     }
 }
 
+/// The newest batches of the segment that is being written, without gaps.
+struct Recent {
+    /// Position, last offset and contents.
+    batches: VecDeque<(u64, i64, Bytes)>,
+    bytes: usize,
+}
+
+/// How many logs there are to share the memory.
+static RECENTS: AtomicUsize = AtomicUsize::new(0);
+
+impl Recent {
+    fn new() -> Self {
+        RECENTS.fetch_add(1, Ordering::Relaxed);
+        Self { batches: VecDeque::new(), bytes: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.batches.clear();
+        self.bytes = 0;
+    }
+
+    fn push(&mut self, pos: u64, last_offset: i64, batch: Bytes) {
+        self.bytes += batch.len();
+        self.batches.push_back((pos, last_offset, batch));
+        let share = RECENT_BYTES / RECENTS.load(Ordering::Relaxed).max(1);
+        while self.bytes > share.clamp(RECENT_PER_LOG.0, RECENT_PER_LOG.1) && self.batches.len() > 1 {
+            self.bytes -= self.batches.pop_front().map_or(0, |b| b.2.len());
+        }
+    }
+
+    /// Has `plan` read from memory if the batch with its offset is here.
+    fn serve(&self, plan: &mut ReadPlan, max_bytes: usize) {
+        let from = self.batches.partition_point(|b| b.1 < plan.offset);
+        // The first one may only be what comes after the batch in question.
+        let Some(first) = self.batches.get(from) else { return };
+        if from == 0 && BatchHeader::parse(&first.2).is_none_or(|b| b.base_offset > plan.offset) {
+            return;
+        }
+        let mut end = first.0;
+        for (pos, _, batch) in self.batches.range(from..) {
+            if *pos >= plan.end || (end - first.0) as usize >= max_bytes.max(1) {
+                break;
+            }
+            plan.recent.push(batch.clone());
+            end += batch.len() as u64;
+        }
+        if !plan.recent.is_empty() {
+            (plan.pos, plan.end) = (first.0, end);
+        }
+    }
+}
+
+impl Drop for Recent {
+    fn drop(&mut self) {
+        RECENTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub struct Log {
     dir: PathBuf,
     limits: Limits,
     /// Never empty; the last one is being written.
     segments: Vec<Segment>,
+    /// Of the file that is being written.
+    end: End,
+    recent: Recent,
     next_offset: i64,
     producers: Producers,
     compaction: Compaction,
@@ -332,7 +395,8 @@ pub struct Log {
     orders: Orders<i64>,
     /// All below is confirmed. Does not count if there is no cluster.
     high_watermark: i64,
-    /// Background fsync of the most recently finished segment.
+    /// Background fsync of the most recently finished segment, and of the directory
+    /// for the name of the one after it.
     syncing: Option<JoinHandle<io::Result<()>>>,
     /// Set after an I/O error that leaves the file in an unknown state.
     failed: bool,
@@ -340,17 +404,35 @@ pub struct Log {
 
 /// Where to read; carried out without holding the log's lock.
 struct ReadPlan {
-    file: Arc<File>,
+    file: Arc<LogFile>,
     offset: i64,
     pos: u64,
     end: u64,
     /// Batches from this offset on are not to be read.
     until: i64,
+    /// If not empty, everything from the `pos` it was made with to `end`.
+    recent: Vec<Bytes>,
 }
 
 impl ReadPlan {
     fn read_at(&self, pos: u64, len: usize) -> io::Result<Bytes> {
-        READ_BUFFERS.filled(len, |buf| self.file.read_exact_at(buf, pos))
+        if self.recent.is_empty() {
+            return self.file.read_at(pos, len);
+        }
+        let start = self.end - self.recent.iter().map(|b| b.len() as u64).sum::<u64>();
+        let from = (pos - start) as usize;
+        if let [only] = &self.recent[..] {
+            return Ok(only.slice(from..from + len));
+        }
+        let all = BUFFERS.filled(from + len, |mut left| {
+            for batch in &self.recent {
+                let (now, later) = left.split_at_mut(batch.len().min(left.len()));
+                now.copy_from_slice(&batch[..now.len()]);
+                left = later;
+            }
+            Ok::<_, io::Error>(())
+        })?;
+        Ok(all.slice(from..))
     }
 
     /// Whole batches from the one holding `offset`, at most `max_bytes` of them,
@@ -405,6 +487,7 @@ impl Log {
     pub fn create(dir: &Path, limits: Limits) -> anyhow::Result<Self> {
         fs::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
         let first = Segment::create(dir, 0)?;
+        File::open(dir)?.sync_all()?;
         Ok(Self::with(dir, limits, vec![first], 0))
     }
 
@@ -414,6 +497,8 @@ impl Log {
             limits,
             high_watermark: segments[0].base_offset,
             segments,
+            end: End::default(),
+            recent: Recent::new(),
             next_offset,
             producers: Producers::default(),
             compaction: Compaction::default(),
@@ -450,7 +535,7 @@ impl Log {
         let mut epochs = Epochs::from(compaction.epochs.clone());
         let mut next_offset = found[0].0;
         let count = found.len();
-        let mut found = found.into_iter().enumerate();
+        let mut found = found.into_iter().enumerate().peekable();
         while let Some((i, (base, path))) = found.next() {
             ensure!(
                 base == next_offset || (base > next_offset && base <= compaction.gaps_until),
@@ -460,11 +545,24 @@ impl Log {
             next_offset = base;
             // Older segments were fsynced before the newer ones were started.
             let may_be_torn = i + 2 >= count;
-            let file = OpenOptions::new().read(true).append(true).open(&path)?;
-            let len = file.metadata()?.len();
+            let file = LogFile::open(&path)?;
+            let len = file.file().metadata()?.len();
             let mut segment = Segment::new(path, file, base);
             scan(&mut segment, len, may_be_torn, &compaction, &mut next_offset, &mut producers, &mut epochs)?;
-            let torn = segment.size < len;
+            let rest = len - segment.size;
+            // The next segment tells whether anything is missing.
+            let complete = found.peek().is_none_or(|(_, (base, _))| {
+                *base == next_offset || (*base > next_offset && *base <= compaction.gaps_until)
+            });
+            let padded = may_be_torn
+                && complete
+                && rest > 0
+                && rest < BLOCK as u64
+                && segment.file.read_at(segment.size, rest as usize)?.iter().all(|&b| b == 0);
+            if padded {
+                segment.file.file().set_len(segment.size)?;
+            }
+            let torn = rest > 0 && !padded;
             if torn {
                 if !may_be_torn {
                     bail!("{} is damaged at byte {}", segment.path.display(), segment.size);
@@ -474,8 +572,8 @@ impl Log {
                     segment.path.display(),
                     len - segment.size
                 );
-                segment.file.set_len(segment.size)?;
-                segment.file.sync_all()?;
+                segment.file.file().set_len(segment.size)?;
+                segment.file.file().sync_all()?;
             }
             segments.push(segment);
             if torn {
@@ -646,13 +744,21 @@ impl Log {
         prefix[12..].copy_from_slice(&header.leader_epoch.to_be_bytes());
 
         let active = self.segments.last_mut().expect("never empty");
-        if let Err(e) = append_all(&active.file, &prefix, &records[prefix.len()..]) {
+        let rest = &records[prefix.len()..];
+        if let Err(e) = active.file.append(&mut self.end, active.size, &prefix, rest) {
+            self.end = End::default();
             // Remove a partial write, or later batches would land after garbage.
-            if let Err(undo) = active.file.set_len(active.size) {
+            if let Err(undo) = active.file.file().set_len(active.size) {
                 error!("{}: taking the partition offline: {undo}", active.path.display());
                 self.failed = true;
             }
             return Err(e);
+        }
+        if active.file.is_direct() {
+            let mut batch = BytesMut::with_capacity(records.len());
+            batch.extend_from_slice(&prefix);
+            batch.extend_from_slice(rest);
+            self.recent.push(active.size, header.last_offset(), batch.freeze());
         }
         active.push(header);
         self.epochs.note(header.leader_epoch, header.base_offset);
@@ -667,9 +773,18 @@ impl Log {
     fn roll(&mut self, now_ms: i64) -> io::Result<()> {
         // Recovery relies on at most one finished segment being unsynced.
         self.finish_sync()?;
+        let dir = File::open(&self.dir)?;
+        let active = self.segments.last().expect("never empty");
+        active.file.trim(&mut self.end, active.size)?;
         let next = Segment::create(&self.dir, self.next_offset)?;
         let file = Arc::clone(&self.active().file);
-        self.syncing = Some(std::thread::spawn(move || file.sync_data()));
+        self.recent.clear();
+        // On a busy disk either can take long, and nobody can use the log until this
+        // returns. If a crash takes the new file, the one before is the last again.
+        self.syncing = Some(std::thread::spawn(move || {
+            file.file().sync_all()?;
+            dir.sync_all()
+        }));
         self.segments.push(next);
         self.producers
             .known
@@ -689,12 +804,13 @@ impl Log {
     /// Forces everything written so far to disk.
     pub fn sync(&mut self) -> io::Result<()> {
         self.finish_sync()?;
-        self.active().file.sync_data()
+        self.active().file.file().sync_data()
     }
 
+    /// Reading more than `max_bytes` with the plan may be in vain, except for the first batch.
     /// Also returns aborted transactions that may overlap with what the plan finds, if
     /// only committed data counts.
-    fn plan_read(&self, offset: i64, view: View) -> Result<Option<Planned>, ResponseError> {
+    fn plan_read(&self, offset: i64, view: View, max_bytes: usize) -> Result<Option<Planned>, ResponseError> {
         if self.failed {
             return Err(ResponseError::KafkaStorageError);
         }
@@ -723,6 +839,9 @@ impl Log {
             if let Some(beyond) = segment.index.get(segment.index.partition_point(|e| e.offset < until)) {
                 plan.end = beyond.pos;
             }
+        }
+        if segment.base_offset == self.active().base_offset {
+            self.recent.serve(&mut plan, max_bytes);
         }
         if view == View::Committed {
             let ended = self.producers.aborted.partition_point(|a| a.marker < offset);
@@ -774,10 +893,13 @@ impl Log {
         if count == self.segments.len() {
             // The next offset lives on in the name of the new segment.
             self.roll(now_ms)?;
+            self.finish_sync()?;
         }
-        if count > 0 && self.epochs != Epochs::default() {
-            // The batches that tell where they start are about to go.
-            self.allow_gaps(self.segments[count].base_offset, &[])?;
+        // The batches that tell where these epochs start are about to go. Most often all
+        // is noted already, and the log need not wait for the disk.
+        let start = self.segments[count].base_offset;
+        if self.epochs.between(0, start).iter().any(|e| !self.compaction.epochs.contains(e)) {
+            self.allow_gaps(start, &[])?;
         }
         let expired = self.segments.drain(..count).collect();
         self.producers.prune_aborted(self.start_offset());
@@ -885,8 +1007,8 @@ impl Log {
             }
             plan.pos += header.size as u64;
         }
-        last.file.set_len(plan.pos)?;
-        last.file.sync_all()?;
+        last.file.file().set_len(plan.pos)?;
+        last.file.file().sync_all()?;
         File::open(&self.dir)?.sync_all()?;
         // Producers and transactions have to be as they were at that point.
         let mut log = Self::open(&self.dir, self.limits)?;
@@ -905,15 +1027,14 @@ impl Log {
             fs::remove_file(&segment.path)?;
         }
         let old = self.active();
-        old.file.set_len(0)?;
-        old.file.sync_all()?;
+        old.file.file().set_len(0)?;
+        old.file.file().sync_all()?;
         let path = segment_path(&self.dir, offset);
         fs::rename(&old.path, &path)?;
         File::open(&self.dir)?.sync_all()?;
         let compaction = Compaction { clean_until: 0, gaps_until: offset, epochs: epochs.clone() };
         save_compaction(&self.dir, &compaction)?;
-        let file = OpenOptions::new().read(true).append(true).open(&path)?;
-        let segment = Segment::new(path, file, offset);
+        let segment = Segment::new(path.clone(), LogFile::open(&path)?, offset);
         *self = Self {
             compaction,
             epochs: epochs.into(),
@@ -1011,7 +1132,7 @@ fn scan(
     epochs: &mut Epochs,
 ) -> io::Result<()> {
     let file = Arc::clone(&segment.file);
-    let mut reader = io::BufReader::with_capacity(1 << 20, &*file);
+    let mut reader = file.reader();
     let mut batch = vec![0; HEADER_LEN];
     while len - segment.size >= HEADER_LEN as u64 {
         batch.resize(HEADER_LEN, 0);
@@ -1047,20 +1168,6 @@ fn scan(
         *next_offset = header.last_offset() + 1;
     }
     Ok(())
-}
-
-/// Writes both parts to a file opened in append mode, without copying them together.
-fn append_all(mut file: &File, a: &[u8], b: &[u8]) -> io::Result<()> {
-    let mut done = 0;
-    while done < a.len() {
-        match file.write_vectored(&[IoSlice::new(&a[done..]), IoSlice::new(b)]) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => done += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    file.write_all(&b[done - a.len()..])
 }
 
 /// A log shared between connections, with a way to wait for new records.
@@ -1348,7 +1455,10 @@ impl Partition {
             waiter.notified().await;
         };
         while offset < end {
-            let plan = self.log().plan_read(offset, View::Everything).map_err(|e| anyhow!("reading: {e}"))?;
+            let plan = self
+                .log()
+                .plan_read(offset, View::Everything, REPLAY_BYTES)
+                .map_err(|e| anyhow!("reading: {e}"))?;
             let Some((plan, _)) = plan else { break };
             let records = plan.read(REPLAY_BYTES, true)?;
             let before = offset;
@@ -1451,7 +1561,7 @@ impl Partition {
             }
             leading.asked(node, at.offset, end, now);
             let raised = log.confirm();
-            let plan = log.plan_read(at.offset, View::Everything);
+            let plan = log.plan_read(at.offset, View::Everything, max_bytes);
             let gaps_until = Some(log.compaction.gaps_until).filter(|until| at.offset < *until);
             let epochs = gaps_until.map(|_| log.epochs.between(at.last_epoch, end));
             (plan, raised, log.high_watermark, end, gaps_until.unwrap_or(0), epochs.unwrap_or_default())
@@ -1580,7 +1690,8 @@ impl Partition {
         let (plan, start_offset, high_watermark, last_stable_offset) = {
             let log = self.log();
             log.leads_in().ok_or(ResponseError::NotLeaderOrFollower)?;
-            let plan = log.plan_read(offset, if committed { View::Committed } else { View::Confirmed })?;
+            let view = if committed { View::Committed } else { View::Confirmed };
+            let plan = log.plan_read(offset, view, max_bytes)?;
             (plan, log.start_offset(), log.high_watermark(), log.last_stable_offset())
         };
         let (mut records, mut aborted) = (Bytes::new(), Vec::new());
@@ -1741,7 +1852,7 @@ impl Partition {
         let base_offset = sources[0].base_offset;
         let cleaned = dir.join(format!("{base_offset:020}.cleaned"));
         let result = (|| {
-            let file = OpenOptions::new().read(true).append(true).create_new(true).open(&cleaned)?;
+            let file = LogFile::create(&cleaned)?;
             let mut segment = Segment::new(segment_path(dir, base_offset), file, base_offset);
             let file = Arc::clone(&segment.file);
             let changed = compact::rewrite(sources, &file, rules, &self.stop, |b| segment.push(b))?;
@@ -1751,8 +1862,9 @@ impl Partition {
             }
             // Retention goes by this if no records are left.
             let newest = fs::metadata(&sources[sources.len() - 1].path)?.modified()?;
-            file.set_modified(newest)?;
-            file.sync_all()?;
+            file.trim(&mut End::default(), segment.size)?;
+            file.file().set_modified(newest)?;
+            file.file().sync_all()?;
             if self.stop.load(Ordering::Relaxed) > 0 {
                 return Err(Stopped.into());
             }
@@ -1849,6 +1961,13 @@ pub(crate) mod tests {
         files
     }
 
+    /// Closes the log so that its last file ends with the last batch.
+    fn without_padding(p: Partition) {
+        let mut log = p.log();
+        let (file, size) = (Arc::clone(&log.active().file), log.active().size);
+        file.trim(&mut log.end, size).unwrap();
+    }
+
     /// 100 batches of 3 records over several segments.
     fn filled(dir: &Path) -> Partition {
         let p = Partition::new(Log::create(dir, limits(2000)).unwrap());
@@ -1857,6 +1976,39 @@ pub(crate) mod tests {
             assert_eq!(append(&p, &batch(&[&v, &v, &v], 1000 + i * 10, None)).unwrap(), i * 3);
         }
         p
+    }
+
+    #[test]
+    fn memory_and_disk_give_the_same_answers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("0");
+        let p = Partition::new(Log::create(&dir, limits(1 << 30)).unwrap());
+        for i in 0..300 {
+            let value = "x".repeat(i * 37 % 5000);
+            append(&p, &batch(&[&value, "y"], 1000, None)).unwrap();
+        }
+        let direct = p.log().active().file.is_direct();
+        assert_eq!(p.log().recent.batches.len(), if direct { 300 } else { 0 });
+        let ask = |p: &Partition| {
+            let sizes = [0, 1, 700, 4096, 60_000, 1 << 20, usize::MAX];
+            let fetch = |(offset, size)| p.fetch(offset, size, offset % 2 == 0, false).unwrap().records;
+            (0..600).flat_map(|o| sizes.map(|s| (o, s))).map(fetch).collect::<Vec<_>>()
+        };
+        let answers = ask(&p);
+        // As if the first half had been too much.
+        for _ in 0..150 {
+            p.log().recent.batches.pop_front();
+        }
+        assert!(answers == ask(&p));
+        // Nothing was finished, so there is padding with direct I/O.
+        drop(p);
+        let p = Partition::new(Log::open(&dir, limits(1 << 30)).unwrap());
+        assert!(p.log().recent.batches.is_empty());
+        assert!(answers == ask(&p));
+        append(&p, &batch(&["z"], 1000, None)).unwrap();
+        assert_eq!(values(p.fetch(600, 1, true, false).unwrap().records), [(600, "z".to_owned())]);
+        let same_start = |(old, new): (&Bytes, &Bytes)| new.starts_with(old);
+        assert!(answers.iter().zip(&ask(&p)).all(same_start));
     }
 
     #[test]
@@ -1915,7 +2067,7 @@ pub(crate) mod tests {
         for damage in ["truncate", "flip", "garbage"] {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("0");
-            drop(filled(&dir));
+            without_padding(filled(&dir));
             let last = segment_files(&dir).pop().unwrap();
             let mut data = fs::read(&last).unwrap();
             let len = data.len();
@@ -1946,7 +2098,7 @@ pub(crate) mod tests {
         let damage = |from_end: usize| {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("0");
-            drop(filled(&dir));
+            without_padding(filled(&dir));
             let files = segment_files(&dir);
             let target = &files[files.len() - from_end];
             let mut data = fs::read(target).unwrap();
@@ -1958,6 +2110,15 @@ pub(crate) mod tests {
         let (opened, left, total) = damage(2);
         assert!(opened.unwrap() < 300);
         assert_eq!(left, total - 1);
+        // The newest segment may be missing altogether.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("0");
+        drop(filled(&dir));
+        let files = segment_files(&dir);
+        let newest = files.last().unwrap();
+        let starts = segment_offset(newest).unwrap();
+        fs::remove_file(newest).unwrap();
+        assert_eq!(Log::open(&dir, limits(2000)).unwrap().end_offset(), starts);
         // Already fsynced, so this is not a crash: keep the evidence.
         let (opened, left, total) = damage(3);
         assert!(opened.is_err());
@@ -2030,7 +2191,7 @@ pub(crate) mod tests {
         };
         let read = |p: &Partition| {
             let mut all = Vec::new();
-            while let Some((plan, _)) = p.log().plan_read(all.len() as i64, View::Everything).unwrap() {
+            while let Some((plan, _)) = p.log().plan_read(all.len() as i64, View::Everything, 1).unwrap() {
                 all.extend(values(plan.read(1, true).unwrap()));
             }
             all.into_iter().map(|(_, value)| value).collect::<Vec<_>>()
@@ -2542,7 +2703,7 @@ pub(crate) mod tests {
         let never = TopicSettings { delete: false, ..settings(1, 1) };
         assert_eq!(p.apply_retention(&never, 9000).unwrap(), 0);
 
-        let (reader, _) = p.log().plan_read(0, View::Confirmed).unwrap().unwrap();
+        let (reader, _) = p.log().plan_read(0, View::Confirmed, 1).unwrap().unwrap();
         let newest: Vec<_> = p.log().segments.iter().map(|s| s.max_timestamp).collect();
         // The second segment's newest record is just within the limit.
         assert_eq!(p.apply_retention(&settings(1000, -1), newest[1] + 1000).unwrap(), 1);
@@ -2569,6 +2730,38 @@ pub(crate) mod tests {
         let p = Partition::new(Log::open(&dir, limits(2000)).unwrap());
         assert_eq!(bounds(&p), (300, 300));
         assert_eq!(append(&p, &batch(&["next"], 9000, None)).unwrap(), 300);
+    }
+
+    #[test]
+    fn retention_notes_an_epoch_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("t");
+        // Every batch gets its own segment.
+        let p = Partition::new(Log::create(&dir, limits(1)).unwrap());
+        for epoch in [3, 5] {
+            p.assign(1, &Placement { isr: vec![1], ..led_by(1, epoch) }, Instant::now());
+            for i in 0..5 {
+                append(&p, &batch(&["x"], i, None)).unwrap();
+            }
+        }
+        let size = p.log().active().size as i64;
+        let keep = |count: i64| {
+            let settings =
+                TopicSettings { retention_bytes: count * size, retention_ms: -1, ..Default::default() };
+            p.apply_retention(&settings, 0).unwrap();
+            let noted = fs::read(dir.join(COMPACTION_FILE)).unwrap();
+            let reopened = Log::open(&dir, limits(1)).unwrap();
+            assert_eq!(reopened.start_offset(), 10 - count);
+            assert_eq!(reopened.epochs, p.log().epochs);
+            assert_eq!(reopened.epochs.between(0, 10), [(3, 0), (5, 5)]);
+            noted
+        };
+        let first = keep(8);
+        // The batch at 5 still tells where its epoch starts.
+        assert_eq!(keep(5), first);
+        let second = keep(4);
+        assert_ne!(second, first);
+        assert_eq!(keep(2), second);
     }
 
     #[test]

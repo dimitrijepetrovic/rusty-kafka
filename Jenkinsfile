@@ -143,6 +143,8 @@ spec:
                 // Not a release build: this one also checks for overflows and runs
                 // the debug assertions.
                 sh 'cargo test --locked'
+                // The log once more, with direct I/O.
+                sh 'DIRECT_IO=1 cargo test --locked --lib'
             }
         }
     }

@@ -66,6 +66,10 @@ struct Args {
     /// Size at which a log segment is finished and a new one started
     #[arg(long, default_value_t = 1 << 30, value_parser = clap::value_parser!(i32).range(1 << 20..))]
     segment_bytes: i32,
+    /// Write and read the log past the page cache, straight to and from the drive. The
+    /// file system has to support it. Was slower in benchmarks
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    direct_io: bool,
     /// Largest record batch accepted
     #[arg(long, default_value_t = 1_048_588, value_parser = clap::value_parser!(i32).range(1..))]
     max_message_bytes: i32,
@@ -113,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
 
     let address = Address { host: host.trim_matches(['[', ']']).to_owned(), port: advertised_port };
 
+    rusty_kafka::disk::use_direct_io(args.direct_io);
     raise_file_limit();
     // Handlers first: a signal arriving during startup must not be lost.
     let mut term = signal(SignalKind::terminate())?;

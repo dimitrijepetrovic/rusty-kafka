@@ -635,6 +635,8 @@ def txn(t, scenario, name=None):
     # Which partition of its offsets topic Kafka lists here is an internal matter.
     out = re.sub(r"__consumer_offsets-\d+(, )?", "", out)
     assert "stuck" not in out, out
+    # Such as what the client logs when it gives up.
+    assert all(": " in line for line in out.splitlines()), out[:2000]
     return dict(line.split(": ", 1) for line in out.splitlines())
 
 

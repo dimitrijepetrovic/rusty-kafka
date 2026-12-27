@@ -4,8 +4,7 @@
 //! files. Swapping them in is up to the log.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -15,6 +14,7 @@ use siphasher::sip128::SipHasher13;
 use uuid::Uuid;
 
 use crate::batch::{BatchHeader, HEADER_LEN, Record};
+use crate::disk::{LogFile, Writer};
 use crate::log::AbortedTransaction;
 
 /// Keys looked at in one pass. A log with more takes several passes. This many
@@ -66,8 +66,8 @@ fn each_batch(
     stop: &AtomicU32,
     mut f: impl FnMut(BatchHeader, Bytes) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
-    let file = File::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
-    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let file = LogFile::open(&source.path).with_context(|| format!("opening {}", source.path.display()))?;
+    let mut reader = file.reader();
     let mut pos = 0;
     while pos < source.size {
         if stop.load(Ordering::Relaxed) > 0 {
@@ -227,12 +227,12 @@ impl Rules<'_> {
 /// Returns whether anything is different from before.
 pub fn rewrite(
     sources: &[Source],
-    out: &File,
+    out: &LogFile,
     rules: &Rules,
     stop: &AtomicU32,
     mut wrote: impl FnMut(&BatchHeader),
 ) -> anyhow::Result<bool> {
-    let mut out = BufWriter::with_capacity(1 << 20, out);
+    let mut out = BufWriter::with_capacity(1 << 20, Writer::new(out));
     let mut changed = false;
     for source in sources {
         each_batch(source, stop, |header, batch| {

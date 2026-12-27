@@ -97,6 +97,10 @@ Connect, Streams, MirrorMaker and tiered storage are out of scope.
 - Records cannot be deleted on request (`kafka-delete-records`).
 - As with Kafka's defaults, an acknowledged write has reached the operating system but not necessarily the
   disk. It survives a crash of the broker, not a power cut.
+- `--direct-io true` writes and reads the log past the page cache. An acknowledged write is then with the
+  drive, but may still be in the drive's own cache, so a power cut can lose it all the same. The newest
+  records are kept in memory for consumers and followers that keep up, up to 128 MiB for all partitions
+  together (more with over 2,000 of them). It was slower in the benchmark below, and is off by default.
 - Batch headers and checksums are verified, but the records inside a batch only for
   compacted topics.
 - Damage at the end of a log is cut off at startup. Damage in older data that was already synced stops
@@ -111,6 +115,10 @@ Connect, Streams, MirrorMaker and tiered storage are out of scope.
 - Transactions work with both the current protocol (`transaction.version` 2) and that of older clients.
   Not supported: aborting a hanging transaction by hand (`kafka-transactions.sh abort`), as the broker does
   that itself when it starts, and two-phase commit with other systems (KIP-939).
+- Kafka's Java client 4.4.0 sometimes sends the request to commit before the records of the transaction. This
+  broker refuses that, and the producer has to be restarted. It happened in about 1 of 50 runs of 300 short
+  transactions each. Kafka refuses it too, but only once the previous transaction is complete, which takes it
+  longer: it did not happen there in 213 runs.
 - Fetch sessions are not offered, so consumers of very many partitions send larger requests.
 
 ## Compared with Apache Kafka
@@ -119,7 +127,8 @@ Measured on 2026-12-26 with Kafka 4.4.0. All nodes and clients shared one machin
 other work to do (9 to 16% CPU before each benchmark round). So the numbers are only good for comparison, and
 say nothing about real networks or separate disks.
 
-All 44 conformance cases for a single node give the same results on both, with one node and with three. So do
+All 45 conformance cases for a single node give the same results on both, with one node and with three, except
+that `txn_many` fails now and then, for the reason given above. So do
 the two that need a cluster: leadership that returns, and partitions that move. Replacing nodes is only tested
 here, as Kafka needs other steps for that.
 
@@ -136,7 +145,7 @@ Three nodes, three copies of everything, `acks=all`, median of 3 rounds (lowest 
 | CPU time of all nodes | 77 s | 34 s |
 
 Kafka ran with its default heap of 1 GB per node; smaller ones were not tried. Memory is what the processes
-hold themselves, without the page cache that both rely on.
+hold themselves, without the page cache that both rely on by default.
 
 Longest pause for clients when a node fails, over 6 rounds each:
 
@@ -151,9 +160,40 @@ Most of the difference after a kill is a setting: Kafka gives up on a silent nod
 (`broker.session.timeout.ms`), and this broker after 3. The shorter time is more easily mistaken about a node
 that is only slow. Neither lost a confirmed record or had one twice.
 
+[OpenMessaging Benchmark](https://openmessaging.cloud/docs/benchmarks/) as an independent check, measured on
+2026-12-27 with producers and consumers at the same time, and little else running on the machine. Three nodes,
+three copies, `acks=all`, 1 KB records, Kafka client 3.6.1, a minute for each run. Median of 3 rounds, or 5 with
+300 partitions (lowest to highest):
+
+| | Kafka | rusty-kafka | with `--direct-io true` |
+|---|---|---|---|
+| **50,000 records/s, 16 partitions**, publish latency, median | 3.6 ms (3.5–3.6) | 1.3 ms (1.2–1.3) | 1.6 ms (1.6–1.7) |
+| 99th percentile | 10 ms (10–10) | 2.6 ms (2.5–227) | 53 ms (49–158) |
+| 99.9th percentile | 15 ms (14–136) | 34 ms (10–751) | 127 ms (124–276) |
+| **100,000 records/s, 16 partitions**, median | 3.5 ms (3.5–3.6) | 1.4 ms (1.4–1.4) | 2.1 ms (2.0–2.2) |
+| 99th percentile | 11 ms (11–11) | 2.9 ms (2.7–2.9) | 83 ms (69–116) |
+| 99.9th percentile | 15 ms (15–17) | 145 ms (6–265) | 188 ms (125–323) |
+| **50,000 records/s, 300 partitions**, median | 12 ms (12–12) | 1.6 ms (1.6–1.7) | 8.5 ms (8.3–9.2) |
+| 99th percentile | 19 ms (19–20) | 3.8 ms (3.4–16) | 52 ms (33–72) |
+| 99.9th percentile | 33 ms (31–144) | 12 ms (8–233) | 105 ms (83–192) |
+| Peak memory of all nodes, 100,000 records/s | 3428 MiB (3409–3449) | 146 MiB (125–158) | 734 MiB (607–947) |
+| CPU time of all nodes, 100,000 records/s | 1089 s (1084–1092) | 623 s (620–633) | 628 s (604–652) |
+
+So this broker is faster for nearly all records, but with 16 partitions its slowest one in a thousand takes
+longer than Kafka's. All kept up with the rate.
+
+The disk used here sometimes finishes no request at all, not even of other programs, for about 8 s. The cause
+is not known. It did not happen during these measurements, but did once while a run was starting. Earlier on
+the same day, with more running on the machine, 5 of 13 runs of this broker with 300 partitions had pauses of
+8 to 28 s, and none of 8 of Kafka.
+
+There is no result for the highest possible rate. The disk used here stops writing for seconds under that load,
+with either broker, and the benchmark does not recover from that.
+
 ## Tests
 
     cargo test                       # parts by themselves, every API version over TCP, a cluster of three
+    DIRECT_IO=1 cargo test --lib     # parts by themselves, with direct I/O
     harness/setup.sh                 # once: downloads Apache Kafka 4.4.0 and kcat into build/ and docker
     cargo build --release
     harness/conformance.py           # same cases against both brokers, results compared

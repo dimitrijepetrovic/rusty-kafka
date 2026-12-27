@@ -110,6 +110,12 @@ public class Txn {
     static void describe(String when, String id) throws Exception {
         try {
             var d = admin.describeTransactions(List.of(name + id)).description(name + id).get();
+            // The end is confirmed first and written to the partitions after that.
+            long deadline = System.currentTimeMillis() + 20000;
+            while (d.state().toString().startsWith("Prepare") && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20);
+                d = admin.describeTransactions(List.of(name + id)).description(name + id).get();
+            }
             say(when + ", transaction", d.state() + " epoch " + d.producerEpoch() + " timeout "
                 + d.transactionTimeoutMs() + " " + new TreeSet<>(d.topicPartitions().stream()
                     .map(Object::toString).toList())

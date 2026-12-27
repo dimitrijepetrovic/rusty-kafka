@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod cluster;
 mod compact;
 pub mod config;
+pub mod disk;
 pub mod frame;
 pub mod group;
 pub mod groups;

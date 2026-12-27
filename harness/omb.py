@@ -57,10 +57,13 @@ warmupDurationMinutes: 1
 testDurationMinutes: 1
 """
 
-# A rate of 0 lets the benchmark look for the highest one that consumers can follow.
+# A rate of 0 lets the benchmark look for the highest one that consumers can follow. That
+# only works if the disk keeps up: after a pause of some seconds the benchmark goes down
+# to about 2 records per second and stays there.
 WORKLOADS = {
     "light": dict(topics=1, partitions=16, clients=1, rate=10_000),
     "steady": dict(topics=1, partitions=16, clients=4, rate=50_000),
+    "fast": dict(topics=1, partitions=16, clients=4, rate=100_000),
     "many partitions": dict(topics=10, partitions=30, clients=1, rate=50_000),
     "highest rate": dict(topics=1, partitions=16, clients=4, rate=0),
 }

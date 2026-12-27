@@ -1,4 +1,4 @@
-//! Reuse of large read buffers.
+//! Reuse of large buffers for reading and writing.
 //!
 //! Consumers that are catching up need megabytes per fetch. Memory fresh from the
 //! kernel costs a page fault per 4 KiB, more than reading cached data into it,
@@ -9,8 +9,25 @@ use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;
 
+use crate::disk::BLOCK;
+
 /// Below this, malloc does well.
 const MIN_POOLED: usize = 64 * 1024;
+
+/// What direct I/O needs for the place in memory, too.
+#[derive(Clone, Copy)]
+#[repr(C, align(4096))]
+struct Block([u8; BLOCK]);
+
+fn bytes(blocks: &[Block]) -> &[u8] {
+    // SAFETY: a `Block` is nothing but its bytes: size and alignment are the same.
+    unsafe { std::slice::from_raw_parts(blocks.as_ptr().cast(), size_of_val(blocks)) }
+}
+
+fn bytes_mut(blocks: &mut [Block]) -> &mut [u8] {
+    // SAFETY: as above, and any byte is valid.
+    unsafe { std::slice::from_raw_parts_mut(blocks.as_mut_ptr().cast(), size_of_val(blocks)) }
+}
 
 pub struct Pool {
     free: Mutex<Free>,
@@ -18,13 +35,14 @@ pub struct Pool {
 }
 
 struct Free {
-    buffers: Vec<Vec<u8>>,
+    /// By the binary logarithm of their size.
+    buffers: [Vec<Vec<Block>>; usize::BITS as usize],
     bytes: usize,
 }
 
 /// Goes back to its pool when the last `Bytes` that refers to it is dropped.
 struct Buffer {
-    data: Vec<u8>,
+    data: Vec<Block>,
     len: usize,
     pool: &'static Pool,
 }
@@ -32,7 +50,7 @@ struct Buffer {
 impl Pool {
     /// Keeps at most `max_idle` bytes in unused buffers.
     pub const fn new(max_idle: usize) -> Self {
-        Self { free: Mutex::new(Free { buffers: Vec::new(), bytes: 0 }), max_idle }
+        Self { free: Mutex::new(Free { buffers: [const { Vec::new() }; _], bytes: 0 }), max_idle }
     }
 
     /// `len` bytes written by `fill`, which must overwrite all of them: they may
@@ -47,27 +65,37 @@ impl Pool {
             fill(&mut data)?;
             return Ok(data.into());
         }
-        let mut buffer = Buffer { data: self.take(len.next_power_of_two()), len, pool: self };
-        fill(&mut buffer.data[..len])?;
+        self.aligned(len, fill)
+    }
+
+    /// The same, at an address that suits direct I/O.
+    pub fn aligned<E>(
+        &'static self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<Bytes, E> {
+        let size = len.next_power_of_two().max(BLOCK);
+        let mut buffer = Buffer { data: self.take(size), len, pool: self };
+        fill(&mut bytes_mut(&mut buffer.data)[..len])?;
         Ok(Bytes::from_owner(buffer))
     }
 
-    fn take(&self, size: usize) -> Vec<u8> {
+    fn take(&self, size: usize) -> Vec<Block> {
         {
             let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
             // The most recently used one is the likeliest to be in the CPU cache.
-            if let Some(i) = free.buffers.iter().rposition(|b| b.len() == size) {
+            if let Some(buffer) = free.buffers[size.ilog2() as usize].pop() {
                 free.bytes -= size;
-                return free.buffers.remove(i);
+                return buffer;
             }
         }
-        vec![0; size]
+        vec![Block([0; BLOCK]); size / BLOCK]
     }
 }
 
 impl AsRef<[u8]> for Buffer {
     fn as_ref(&self) -> &[u8] {
-        &self.data[..self.len]
+        &bytes(&self.data)[..self.len]
     }
 }
 
@@ -75,9 +103,10 @@ impl Drop for Buffer {
     fn drop(&mut self) {
         let data = std::mem::take(&mut self.data);
         let mut free = self.pool.free.lock().unwrap_or_else(PoisonError::into_inner);
-        if free.bytes + data.len() <= self.pool.max_idle {
-            free.bytes += data.len();
-            free.buffers.push(data);
+        let size = size_of_val(&data[..]);
+        if free.bytes + size <= self.pool.max_idle {
+            free.bytes += size;
+            free.buffers[size.ilog2() as usize].push(data);
         }
     }
 }
@@ -122,6 +151,6 @@ mod tests {
         assert_eq!(POOL.free.lock().unwrap().bytes, 2 * 131_072);
         // Too large to ever be kept.
         drop(get(&POOL, 400_000, 0));
-        assert_eq!(POOL.free.lock().unwrap().buffers.len(), 2);
+        assert_eq!(POOL.free.lock().unwrap().buffers.iter().map(Vec::len).sum::<usize>(), 2);
     }
 }
