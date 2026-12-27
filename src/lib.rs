@@ -1,3 +1,4 @@
+mod admin;
 pub mod batch;
 pub mod calls;
 pub mod catalog;

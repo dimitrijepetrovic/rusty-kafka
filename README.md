@@ -42,17 +42,36 @@ others, on up to three nodes. The next leader reads them and goes on: members st
 transaction that was being committed or aborted is completed. As in Kafka, clients cannot write to these
 topics, but what is in them is a format of its own.
 
+After a failure, leaders return to the first node of each partition's list within five minutes
+(`--leader-rebalance-interval-ms`), or at once with `kafka-leader-election.sh --election-type preferred`.
+`kafka-reassign-partitions.sh` moves partitions to other nodes while they are used.
+
+### Adding, removing and replacing nodes
+
+To add a node, start it with an empty data directory, `--join`, and a `--cluster` list with itself and at
+least one of the others. It first copies what the cluster has decided, then gets a vote. Partitions only go
+there if you create or move them there.
+
+To remove a node, move its partitions away with `kafka-reassign-partitions.sh`, and then run:
+
+    kafka-cluster.sh unregister --bootstrap-server host1:9092 --id 3
+
+The node learns this and ends. **If a node has lost its disk, do the same**, then start it with an empty data
+directory and `--join`, and move the partitions back. Never start one of the first nodes with an empty data
+directory and *without* `--join`: it would vote again in decisions that it no longer knows.
+
+`--cluster` decides which nodes there are only when a cluster starts for the first time. After that, it only
+says where to find them.
+
 What a cluster cannot do yet:
 
-- After a failure, leadership stays where it went. It does not return to the first node of the list, so
-  leaders can gather on a few nodes.
-- Partitions cannot be moved between nodes, and a partition with no node in sync left waits for one,
-  however long that takes (`unclean.leader.election.enable` is not offered).
+- A partition with no node in sync left waits for one, however long that takes
+  (`unclean.leader.election.enable` is not offered). If their disks are lost, its topic has to be deleted
+  before the nodes can be removed.
+- Moves run as fast as they can. `kafka-reassign-partitions.sh --throttle` is refused.
 - A leader whose disk fails refuses requests, but does not hand over until it is stopped.
 - As in Kafka, a confirmed record is in the memory of all nodes in sync, not necessarily on their disks. A
   power cut that hits all of them together, or within a few seconds, can lose it.
-- Nodes cannot be added or removed: the list must stay as it was when the cluster was created. A node that
-  has lost its data directory must not be started again with an empty one, since it may have voted before.
 - The data directory of a single node cannot be turned into one of a cluster, or the reverse.
 - The format of the files and of the protocol between nodes may change without a way to upgrade.
 
@@ -100,7 +119,9 @@ Measured on 2026-12-26 with Kafka 4.4.0. All nodes and clients shared one machin
 other work to do (9 to 16% CPU before each benchmark round). So the numbers are only good for comparison, and
 say nothing about real networks or separate disks.
 
-All 43 conformance cases give the same results on both, with one node and with three.
+All 44 conformance cases for a single node give the same results on both, with one node and with three. So do
+the two that need a cluster: leadership that returns, and partitions that move. Replacing nodes is only tested
+here, as Kafka needs other steps for that.
 
 Three nodes, three copies of everything, `acks=all`, median of 3 rounds (lowest to highest):
 
@@ -142,10 +163,14 @@ that is only slow. Neither lost a confirmed record or had one twice.
     harness/failover.py --target kafka-cluster      # or kafka-cluster-3s, which gives up on nodes sooner
     harness/bench.py                 # throughput, latency, memory, CPU
     harness/bench.py --clusters      # the same with three nodes each
+    harness/setup-omb.sh             # once: downloads and builds OpenMessaging Benchmark in build/
+    harness/omb.py                   # runs it against both, with three nodes each
 
-`tests/replication.rs` plays random histories of three nodes with crashes, power cuts and delayed messages,
-and checks that nothing confirmed changes or gets lost. `SEEDS=12000 cargo test --test replication` plays
-more of them than the usual 240; `FIRST_SEED` repeats a particular one.
+`tests/replication.rs` plays random histories of nodes with crashes, power cuts, delayed messages and
+partitions that move, and checks that nothing confirmed changes or gets lost. `src/raft/tests.rs` does the
+same for Raft, with nodes that are added, removed, and come back without their data.
+`SEEDS=12000 cargo test --test replication` plays more of them than the usual 240; `FIRST_SEED` repeats a
+particular one.
 
 The harness needs Java, Docker and Python 3. The conformance cases drive the brokers from outside with
 Kafka's own command line tools, with kcat, which uses librdkafka, and with `harness/Txn.java`, which runs

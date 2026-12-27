@@ -11,6 +11,7 @@ only if the assertions hold; with several targets, the observations must also ma
 """
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -19,7 +20,9 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
-from targets import ALL_TARGETS, KAFKA, ROOT, TARGETS, java, java_command, kcat
+from targets import (
+    ALL_TARGETS, KAFKA, ROOT, TARGETS, Cluster, RustyCluster, RustyNode, java, java_command, kcat,
+)
 
 CASES = []
 
@@ -27,6 +30,14 @@ CASES = []
 def case(fn):
     CASES.append(fn)
     return fn
+
+
+def case_for(kind):
+    """A case that is left out for other targets."""
+    def add(fn):
+        fn.kind = kind
+        return case(fn)
+    return add
 
 
 def ok(result):
@@ -720,7 +731,10 @@ def zz_group_survives_broker_restart(t):
     """A running consumer carries on, and committed offsets are still there."""
     create(t, "g-crash", 2)
     lines = [f"m{i}" for i in range(100)]
-    ok(kcat(t, "-P", "-t", "g-crash", stdin="\n".join(lines) + "\n"))
+    # Both partitions need some, or the first group may have no offset for one of them, and
+    # would then start at its end.
+    for p in range(2):
+        ok(kcat(t, "-P", "-t", "g-crash", "-p", str(p), stdin="\n".join(lines[p::2]) + "\n"))
     group_consume(t, "stopped", "g-crash", 100, "--from-beginning")
     before = group_offsets(t, "stopped")
     with Consumer(t, "running", "g-crash", auto_commit_interval_ms=200) as c:
@@ -757,6 +771,111 @@ def zz_kill_and_restart(t):
     return ends
 
 
+def placement(t, topic):
+    """(leader, replicas, in sync) of each partition."""
+    out = ok(topics(t, "--describe", "--topic", topic))
+    rows = re.findall(r"Partition: \d+\s+Leader: (\S+)\s+Replicas: (\S+)\s+Isr: (\S*)", out)
+    return [(leader, replicas, ",".join(sorted(isr.split(",")))) for leader, replicas, isr in rows]
+
+
+def reassign(t, moves, action):
+    """`moves` has the new replicas by topic and partition."""
+    plan = {"version": 1, "partitions": [
+        {"topic": topic, "partition": p, "replicas": replicas} for (topic, p), replicas in moves.items()]}
+    with tempfile.NamedTemporaryFile("w", suffix=".json") as file:
+        json.dump(plan, file)
+        file.flush()
+        return java("kafka-reassign-partitions", "--bootstrap-server", t.bootstrap,
+                    "--reassignment-json-file", file.name, action)
+
+
+def move(t, moves):
+    ok(reassign(t, moves, "--execute"))
+    until(lambda: "still in progress" not in ok(reassign(t, moves, "--verify")))
+
+
+@case
+def log_dirs(t):
+    create(t, "dirs", 2)
+    produce(t, "dirs", ["x" * 1000] * 20)
+    out = ok(java("kafka-log-dirs", "--bootstrap-server", t.bootstrap, "--describe", "--topic-list", "dirs"))
+    brokers = json.loads(out.splitlines()[-1])["brokers"]
+    found = [(p["partition"], p["size"], p["offsetLag"], p["isFuture"])
+             for b in brokers for d in b["logDirs"] for p in d["partitions"]]
+    copies = len(found) // 2
+    assert sum(size for _, size, _, _ in found) > 20_000 * copies, found
+    return sorted((p, lag, future) for p, _, lag, future in found)
+
+
+@case_for(Cluster)
+def partitions_move(t):
+    ok(topics(t, "--create", "--topic", "move", "--replica-assignment", "1:2,2:3"))
+    produce(t, "move", [f"r{i}" for i in range(500)])
+    ends = offsets(t, "move", -1)
+    before = placement(t, "move")
+    move(t, {("move", 0): [3, 1], ("move", 1): [1]})
+    until(lambda: [p[1:] for p in placement(t, "move")] == [("3,1", "1,3"), ("1", "1")])
+    assert offsets(t, "move", -1) == ends, ends
+    lines = [l for p in (0, 1) for n in [int(ends[p].rsplit(":", 1)[1])] if n
+             for l in consume(t, "move", n, partition=p)]
+    assert sorted(lines) == sorted(f"r{i}" for i in range(500)), len(lines)
+    unknown = reassign(t, {("move", 0): [1, 9]}, "--execute")
+    assert unknown.returncode != 0 or "rror" in unknown.stdout + unknown.stderr, unknown
+    return before, [p[1:] for p in placement(t, "move")]
+
+
+@case_for(Cluster)
+def zz_leadership_returns(t):
+    ok(topics(t, "--create", "--topic", "lead", "--replica-assignment", "1:2:3"))
+    first = t.nodes[0]
+    first.kill()
+    until(lambda: placement(t, "lead")[0][0] in ("2", "3"))
+    first.start(fresh=False)
+    until(lambda: placement(t, "lead")[0][2] == "1,2,3")
+    moved = placement(t, "lead")[0][0]
+    elect = ("--bootstrap-server", t.bootstrap, "--election-type", "preferred", "--topic", "lead", "--partition", 0)
+    ok(java("kafka-leader-election", *elect))
+    until(lambda: placement(t, "lead") == [("1", "1,2,3", "1,2,3")])
+    again = ok(java("kafka-leader-election", *elect))
+    return moved, placement(t, "lead"), again
+
+
+@case_for(RustyCluster)
+def zz_nodes_come_and_go(t):
+    """Kafka needs other steps for this."""
+    ok(topics(t, "--create", "--topic", "swap", "--replica-assignment", "1:2:3"))
+    lines = [f"r{i}" for i in range(500)]
+    produce(t, "swap", lines)
+    third, fourth = t.nodes[2], RustyNode(4)
+    unregister = lambda: java("kafka-cluster", "unregister", "--bootstrap-server", t.bootstrap, "--id", 3)
+    everywhere = lambda: {name.split()[1]: None for name in ok(topics(t, "--describe")).splitlines()
+                          if name.startswith("Topic:")}
+    fourth.start()
+    try:
+        until(lambda: "(id: 4 " in java("kafka-broker-api-versions", "--bootstrap-server", t.bootstrap).stdout)
+        refused = unregister()
+        assert "Move them" in refused.stdout + refused.stderr, refused
+        moves = {}
+        for topic in everywhere():
+            for p, row in enumerate(placement(t, topic)):
+                replicas = [int(r) for r in row[1].split(",")]
+                if 3 in replicas:
+                    moves[topic, p] = [4 if r == 3 else r for r in replicas]
+        move(t, moves)
+        ok(unregister())
+        assert third.proc.wait(30) != 0
+        assert consume(t, "swap", 500) == lines
+        # And back, with an empty disk.
+        third.node_joins = True
+        third.start()
+        until(lambda: "(id: 3 " in java("kafka-broker-api-versions", "--bootstrap-server", t.bootstrap).stdout)
+        move(t, {("swap", 0): [3, 1, 2]})
+        until(lambda: placement(t, "swap")[0][2] == "1,2,3")
+        return placement(t, "swap")[0][1:]
+    finally:
+        fourth.stop()
+
+
 def attempt(name, target, fn):
     began = time.monotonic()
     try:
@@ -771,6 +890,7 @@ def attempt(name, target, fn):
 def run(name, selected, workers):
     """Cases use their own topics, so they run concurrently, except those that kill the broker."""
     target = ALL_TARGETS[name]()
+    selected = [c for c in selected if isinstance(target, getattr(c, "kind", object))]
     print(f"== {name}: started in {target.start():.2f}s", flush=True)
     try:
         shared = [c for c in selected if not c.__name__.startswith("zz_")]
@@ -799,15 +919,16 @@ def main():
         results = dict(zip(names, pool.map(lambda n: run(n, selected, args.workers), names)))
 
     bad = sum(r[0] != "ok" for per in results.values() for r in per.values())
-    if len(results) > 1:
-        for fn in selected:
-            seen = [per[fn.__name__] for per in results.values() if fn.__name__ in per]
-            if all(s[0] == "ok" for s in seen) and any(s != seen[0] for s in seen):
+    # Replicas and the like depend on the number of nodes, so clusters have their own comparison.
+    alone = [n for n in results if not issubclass(ALL_TARGETS[n], Cluster)]
+    for alike in alone, [n for n in results if n not in alone]:
+        for name in (fn.__name__ for fn in selected):
+            seen = {n: results[n][name] for n in alike if name in results[n]}
+            if all(s[0] == "ok" for s in seen.values()) and len({repr(s[1]) for s in seen.values()}) > 1:
                 bad += 1
-                print(f"DIFFERS {fn.__name__}")
-                for name, per in results.items():
-                    if fn.__name__ in per:
-                        print(f"    {name}: {str(per[fn.__name__][1])[:600]}")
+                print(f"DIFFERS {name}")
+                for n, s in seen.items():
+                    print(f"    {n}: {str(s[1])[:600]}")
     ran = ", ".join(f"{len(per)} on {name}" for name, per in results.items())
     print(f"cases: {ran}; {bad} problem(s)")
     sys.exit(bool(bad))

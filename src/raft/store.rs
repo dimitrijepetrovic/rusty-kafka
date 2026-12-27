@@ -54,7 +54,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raft::Raft;
+    use crate::raft::{Raft, founders};
     use std::fs;
 
     type Node = Raft<String, Vec<String>>;
@@ -70,7 +70,7 @@ mod tests {
 
     fn open(dir: &Path) -> (Node, Store) {
         let (store, durable) = Store::open(dir).unwrap();
-        (Raft::new(1, &[1], durable, 1), store)
+        (Raft::new(1, &founders(1..=1), durable, 1), store)
     }
 
     fn elect(node: &mut Node) {

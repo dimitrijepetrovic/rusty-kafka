@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::future::poll_fn;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -69,23 +69,21 @@ pub(crate) struct Question {
 /// The way to the other nodes. A single node has none.
 #[derive(Default)]
 pub struct Calls {
-    peers: HashMap<NodeId, mpsc::Sender<Question>>,
+    peers: RwLock<HashMap<NodeId, mpsc::Sender<Question>>>,
     /// Answers the questions of others, once it exists.
     broker: OnceLock<Weak<Broker>>,
 }
 
 impl Calls {
-    pub(crate) fn new(
-        nodes: impl Iterator<Item = NodeId>,
-    ) -> (Arc<Self>, HashMap<NodeId, mpsc::Receiver<Question>>) {
-        let mut queues = HashMap::new();
-        let peers = nodes.map(|node| {
-            let (sender, queue) = mpsc::channel(QUEUE);
-            queues.insert(node, queue);
-            (node, sender)
-        });
-        let calls = Self { peers: peers.collect(), broker: OnceLock::new() };
-        (Arc::new(calls), queues)
+    /// Returns the questions for `node` from now on.
+    pub(crate) fn connect(&self, node: NodeId) -> mpsc::Receiver<Question> {
+        let (sender, queue) = mpsc::channel(QUEUE);
+        self.peers.write().expect("calls lock").insert(node, sender);
+        queue
+    }
+
+    pub(crate) fn disconnect(&self, node: NodeId) {
+        self.peers.write().expect("calls lock").remove(&node);
     }
 
     /// From now on, `broker` answers.
@@ -95,7 +93,8 @@ impl Calls {
 
     async fn ask(&self, node: NodeId, call: Call) -> Answer {
         let (sender, answer) = oneshot::channel();
-        let peer = self.peers.get(&node).ok_or(ResponseError::NetworkException)?;
+        let peer = self.peers.read().expect("calls lock").get(&node).cloned();
+        let peer = peer.ok_or(ResponseError::NetworkException)?;
         peer.try_send(Question { call, answer: sender }).map_err(|_| ResponseError::NetworkException)?;
         match timeout(PATIENCE, answer).await {
             Ok(Ok(answer)) => from_wire(answer),

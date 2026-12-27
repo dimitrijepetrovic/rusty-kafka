@@ -17,11 +17,12 @@
 //! In a cluster, `meta.json` says what this node has carried out. So it is known
 //! after a restart which logs must be there, and which are still to be created.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,8 @@ use crate::metadata::{Address, Broker, Command, Metadata, PRODUCER_ID_BLOCK, Pla
 pub use crate::metadata::{ApiError, ApiResult};
 use crate::raft::{self, NodeId};
 
+/// How long to wait before trying to join again.
+const RETRY: Duration = Duration::from_millis(500);
 /// How long to wait for the others to know that this node stops.
 const FAREWELL: Duration = Duration::from_secs(2);
 /// Three ticks of the cluster, as it runs in production.
@@ -128,7 +131,7 @@ pub struct Defaults {
 /// What a node of a cluster needs to know about it.
 struct Member {
     id: NodeId,
-    nodes: Vec<NodeId>,
+    nodes: AtomicUsize,
     proposals: Arc<Proposals>,
     /// Tells this run of the broker from earlier ones.
     session: Uuid,
@@ -158,16 +161,11 @@ impl Catalog {
         Self::open_as(dir, defaults, None)
     }
 
-    /// For node `id` of a cluster of `nodes`. Changes wait for [`crate::cluster::Cluster`].
-    pub fn open_member(
-        dir: &Path,
-        defaults: Defaults,
-        id: NodeId,
-        nodes: impl Iterator<Item = NodeId>,
-    ) -> anyhow::Result<Self> {
+    /// For node `id` of a cluster. Changes wait for [`crate::cluster::Cluster`].
+    pub fn open_member(dir: &Path, defaults: Defaults, id: NodeId) -> anyhow::Result<Self> {
         let member = Member {
             id,
-            nodes: nodes.collect(),
+            nodes: AtomicUsize::new(1),
             proposals: Arc::default(),
             session: Uuid::new_v4(),
             address: OnceLock::new(),
@@ -223,6 +221,7 @@ impl Catalog {
             if catalog.is_member() {
                 // What this node was before may not be true any more.
                 topic.local().for_each(|(_, p)| p.retire());
+                catalog.remove_moved(&topic)?;
             }
             live.insert(topic);
         }
@@ -255,12 +254,12 @@ impl Catalog {
         let me = self.member.as_ref().map(|m| m.id);
         let mut logs = Vec::with_capacity(meta.partitions as usize);
         for i in 0..meta.partitions {
-            logs.push(if let Some(open) = old.as_ref().and_then(|t| t.logs.get(i as usize)?.as_ref()) {
-                Some(Arc::clone(open))
-            } else if me.is_none_or(|me| meta.placement[i as usize].replicas.contains(&me)) {
-                Some(Arc::new(Partition::new(log(i, Limits::from(&settings))?)))
-            } else {
+            logs.push(if me.is_some_and(|me| !meta.placement[i as usize].replicas.contains(&me)) {
                 None
+            } else if let Some(open) = old.as_ref().and_then(|t| t.logs.get(i as usize)?.as_ref()) {
+                Some(Arc::clone(open))
+            } else {
+                Some(Arc::new(Partition::new(log(i, Limits::from(&settings))?)))
             });
         }
         Ok(Topic {
@@ -272,6 +271,19 @@ impl Catalog {
             me,
             logs,
         })
+    }
+
+    /// Removes logs of partitions that this node had before they moved elsewhere, in
+    /// case it stopped before it could do so.
+    fn remove_moved(&self, topic: &Topic) -> anyhow::Result<()> {
+        for i in (0..topic.len()).filter(|i| topic.logs[*i as usize].is_none()) {
+            let dir = self.partition_dir(topic.id, i);
+            if dir.exists() {
+                info!("removing {}, as {}-{i} has moved to other nodes", dir.display(), topic.name);
+                fs::remove_dir_all(&dir)?;
+            }
+        }
+        Ok(())
     }
 
     fn live(&self) -> RwLockReadGuard<'_, Live> {
@@ -292,6 +304,11 @@ impl Catalog {
 
     pub fn all(&self) -> Vec<Arc<Topic>> {
         self.live().by_name.values().cloned().collect()
+    }
+
+    /// Where the data is.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn cluster_id(&self) -> String {
@@ -346,7 +363,26 @@ impl Catalog {
 
     /// How many nodes the cluster has, whether they are up or not.
     pub(crate) fn nodes(&self) -> usize {
-        self.member.as_ref().map_or(1, |m| m.nodes.len())
+        self.member.as_ref().map_or(1, |m| m.nodes.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_nodes(&self, count: usize) {
+        if let Some(member) = &self.member {
+            member.nodes.store(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Index of the last command that was carried out, and the nodes that are not to
+    /// take part any more. `None` while something is being carried out.
+    pub(crate) fn removed(&self) -> Option<(u64, BTreeSet<NodeId>)> {
+        let state = self.state.try_lock().ok()?;
+        Some((state.applied, state.removed.clone()))
+    }
+
+    /// Removes a node from the cluster. Only for members.
+    pub(crate) async fn unregister(&self, node: NodeId) -> ApiResult<()> {
+        let proposals = self.proposals().expect("a member of a cluster");
+        proposals.submit(Command::Unregister { node }).await.map(drop)
     }
 
     /// Makes this broker known to the cluster. Afterwards, this node knows
@@ -365,6 +401,7 @@ impl Catalog {
         let command = Command::Register { node: member.id, address, cluster_id, session: member.session };
         while let Err(ApiError(_, message)) = member.proposals.submit(command.clone()).await {
             warn!("could not join the cluster yet: {message}");
+            tokio::time::sleep(RETRY).await;
         }
     }
 
@@ -487,6 +524,8 @@ impl Catalog {
             .as_ref()
             .filter(|m| state.brokers.get(&m.id).is_some_and(|b| b.up && b.session == m.session));
         let now = Instant::now();
+        // Partitions that have moved to other nodes.
+        let mut moved = Vec::new();
         for topic in &changed {
             let limits = Limits::from(&topic.settings);
             for (i, p) in topic.local() {
@@ -498,6 +537,11 @@ impl Catalog {
                 }
             }
             let old = self.by_id(topic.id);
+            for (i, p) in old.iter().flat_map(|old| old.local()) {
+                if topic.logs[i as usize].is_none() {
+                    moved.push((topic.name.clone(), i, self.partition_dir(topic.id, i), Arc::clone(p)));
+                }
+            }
             if old.is_some_and(|old| old.overrides == topic.overrides && old.len() == topic.len()) {
                 continue;
             }
@@ -520,6 +564,15 @@ impl Catalog {
         }
         if let Some(member) = &self.member {
             member.changes.send_replace(());
+        }
+        for (name, i, dir, p) in moved {
+            p.retire();
+            p.stop_and_wait();
+            // What is left will be removed at the next start.
+            match fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() != ErrorKind::NotFound => error!("removing {}: {e}", dir.display()),
+                _ => info!("{name}-{i} has moved to other nodes"),
+            }
         }
         for topic in gone {
             for (_, p) in topic.local() {
@@ -617,6 +670,22 @@ impl Catalog {
                 result => return result.map(drop),
             }
         }
+    }
+
+    /// Has the preferred leaders of these partitions lead, where they can.
+    pub fn elect(&self, partitions: Vec<(Uuid, i32)>) -> ApiResult<()> {
+        self.execute(Command::Elect { partitions }).map(drop)
+    }
+
+    /// Has a partition move to these nodes, or stop moving. Only for members.
+    pub(crate) async fn reassign(
+        &self,
+        topic: Uuid,
+        partition: i32,
+        target: Option<Vec<NodeId>>,
+    ) -> ApiResult<()> {
+        let proposals = self.proposals().expect("only a member's partitions move");
+        proposals.submit(Command::Move { topic, partition, target }).await.map(drop)
     }
 
     pub fn delete(&self, topic: &Topic) -> ApiResult<()> {
@@ -799,7 +868,40 @@ mod tests {
 
     fn member(dir: &Path, id: NodeId) -> anyhow::Result<Catalog> {
         let defaults = Defaults { partitions: 1, replication: 1, settings: TopicSettings::default() };
-        Catalog::open_member(dir, defaults, id, 1..=3)
+        Catalog::open_member(dir, defaults, id)
+    }
+
+    #[test]
+    fn a_partition_that_moves_away_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = member(tmp.path(), 1).unwrap();
+        let id = Uuid::new_v4();
+        let to = |node| proposal(Command::Move { topic: id, partition: 0, target: Some(vec![node]) });
+        let synced = |version, isr: &[NodeId]| {
+            let isr = isr.to_vec();
+            let change = crate::metadata::IsrChange { topic: id, partition: 0, epoch: 0, version, isr };
+            proposal(Command::Isr { changes: vec![change] })
+        };
+        for (i, entry) in [register(1), register(2), creation("t", id, vec![1, 2]), to(2)].iter().enumerate()
+        {
+            c.commit(i as u64 + 1, entry.clone()).unwrap();
+        }
+        let dir = c.partition_dir(id, 0);
+        let log = Arc::clone(c.by_name("t").unwrap().replica(0).unwrap());
+        assert!(dir.exists());
+        c.commit(5, synced(1, &[1, 2])).unwrap();
+        assert!(!dir.exists() && log.log().leads_in().is_none());
+        assert_eq!(c.by_name("t").unwrap().local().count(), 0);
+
+        // It stopped before the files were gone.
+        drop(c);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("00000000000000000000.log"), "x").unwrap();
+        let c = member(tmp.path(), 1).unwrap();
+        assert!(!dir.exists());
+        // And back again.
+        c.commit(6, to(1)).unwrap();
+        assert!(dir.exists() && c.by_name("t").unwrap().replica(0).is_ok());
     }
 
     fn proposal(command: Command) -> Option<Proposal> {

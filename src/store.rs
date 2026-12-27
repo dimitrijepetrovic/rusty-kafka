@@ -178,6 +178,13 @@ impl<T: Table> Store<T> {
         }
     }
 
+    /// Has the other nodes confirm that this one is still in charge, for which it needs
+    /// a change that has no effect. Whoever does nothing because of what it knows, or
+    /// just tells it, may have been replaced by a node that knows more.
+    pub fn assure(&mut self, no_effect: Change<T>) -> Result<Ticket, ResponseError> {
+        if self.is_replicated() { self.append(no_effect) } else { Ok(Ticket::default()) }
+    }
+
     /// What is about to happen, but may still get lost.
     pub fn unconfirmed(&self) -> impl Iterator<Item = &(T::Key, Option<T::Value>)> {
         let waiting = match &self.place {

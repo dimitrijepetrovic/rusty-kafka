@@ -70,7 +70,12 @@ pub const APIS: &[(ApiKey, i16, i16)] = &[
     (ApiKey::DescribeConfigs, 1, 4),
     (ApiKey::CreatePartitions, 0, 3),
     (ApiKey::DeleteGroups, 0, 3),
+    (ApiKey::ElectLeaders, 0, 2),
     (ApiKey::IncrementalAlterConfigs, 0, 1),
+    (ApiKey::DescribeLogDirs, 1, 4),
+    (ApiKey::AlterPartitionReassignments, 0, 1),
+    (ApiKey::ListPartitionReassignments, 0, 0),
+    (ApiKey::UnregisterBroker, 0, 0),
     (ApiKey::OffsetDelete, 0, 0),
     (ApiKey::DescribeProducers, 0, 0),
     (ApiKey::DescribeTransactions, 0, 0),
@@ -173,6 +178,19 @@ impl Broker {
             RequestKind::CreatePartitions(r) => {
                 ResponseKind::CreatePartitions(block_in_place(|| self.create_partitions(r)))
             }
+            RequestKind::ElectLeaders(r) => {
+                ResponseKind::ElectLeaders(block_in_place(|| self.elect_leaders(r)))
+            }
+            RequestKind::AlterPartitionReassignments(r) => {
+                ResponseKind::AlterPartitionReassignments(self.alter_reassignments(r).await)
+            }
+            RequestKind::ListPartitionReassignments(r) => {
+                ResponseKind::ListPartitionReassignments(self.list_reassignments(r))
+            }
+            RequestKind::UnregisterBroker(r) => ResponseKind::UnregisterBroker(self.unregister(r).await),
+            RequestKind::DescribeLogDirs(r) => {
+                ResponseKind::DescribeLogDirs(block_in_place(|| self.describe_log_dirs(r)))
+            }
             RequestKind::InitProducerId(r) => {
                 ResponseKind::InitProducerId(self.init_producer_id(r, version).await)
             }
@@ -203,7 +221,7 @@ impl Broker {
             RequestKind::Heartbeat(r) => ResponseKind::Heartbeat(self.heartbeat(r)),
             RequestKind::LeaveGroup(r) => ResponseKind::LeaveGroup(self.leave_group(r, version)),
             RequestKind::OffsetCommit(r) => ResponseKind::OffsetCommit(self.offset_commit(r, version).await),
-            RequestKind::OffsetFetch(r) => ResponseKind::OffsetFetch(self.offset_fetch(r, version)),
+            RequestKind::OffsetFetch(r) => ResponseKind::OffsetFetch(self.offset_fetch(r, version).await),
             RequestKind::ListGroups(r) => ResponseKind::ListGroups(self.list_groups(r)),
             RequestKind::DescribeGroups(r) => ResponseKind::DescribeGroups(self.describe_groups(r, version)),
             RequestKind::DeleteGroups(r) => ResponseKind::DeleteGroups(self.delete_groups(r).await),
@@ -666,9 +684,18 @@ impl Broker {
     fn alter_configs(&self, request: IncrementalAlterConfigsRequest) -> IncrementalAlterConfigsResponse {
         let responses = request.resources.into_iter().map(|r| {
             let result = if r.resource_type == TOPIC_RESOURCE {
-                let change = |overrides: &mut _, now: &_| change_settings(&r.configs, overrides, now);
-                self.check_changeable(&r.resource_name)
-                    .and_then(|()| self.catalog.alter(&r.resource_name, change, request.validate_only))
+                let change = |overrides: &mut Overrides, now: &_| {
+                    let before = overrides.clone();
+                    change_settings(&r.configs, overrides, now)?;
+                    // Tools that move partitions remove settings that were never there.
+                    if *overrides == before { Ok(()) } else { self.check_changeable(&r.resource_name) }
+                };
+                self.catalog.alter(&r.resource_name, change, request.validate_only)
+            } else if r.resource_type == BROKER_RESOURCE
+                && r.configs.iter().all(|c| c.config_operation == DELETE)
+            {
+                // Brokers have none, so there is nothing to do. Tools ask for this to clean up.
+                Ok(())
             } else {
                 Err(ApiError(ResponseError::InvalidRequest, "Only topic settings can be changed.".into()))
             };
@@ -737,6 +764,11 @@ fn required(name: &str, value: Option<&StrBytes>) -> Result<String, ApiError> {
     })
 }
 
+/// Type code of a broker in the APIs for settings.
+const BROKER_RESOURCE: i8 = 4;
+/// The operation that removes a setting.
+const DELETE: i8 = 1;
+
 /// Applies the operations of one IncrementalAlterConfigs resource.
 fn change_settings(
     changes: &[AlterableConfig],
@@ -744,7 +776,6 @@ fn change_settings(
     now: &TopicSettings,
 ) -> Result<(), ApiError> {
     const SET: i8 = 0;
-    const DELETE: i8 = 1;
     const APPEND: i8 = 2;
     const SUBTRACT: i8 = 3;
     for (i, c) in changes.iter().enumerate() {

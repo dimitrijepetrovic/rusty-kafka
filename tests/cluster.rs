@@ -5,13 +5,16 @@ mod common;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::*;
 use kafka_protocol::ResponseError;
+use kafka_protocol::messages::alter_partition_reassignments_request::{
+    ReassignablePartition, ReassignableTopic,
+};
 use kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic;
 use kafka_protocol::messages::create_topics_request::CreatableReplicaAssignment;
 use kafka_protocol::messages::delete_topics_request::DeleteTopicState;
@@ -31,13 +34,13 @@ use kafka_protocol::records::RecordBatchDecoder;
 use rusty_kafka::catalog::Catalog;
 use rusty_kafka::cluster::{Cluster, Config, Proposal};
 use rusty_kafka::metadata::{Address, Metadata};
-use rusty_kafka::raft::Raft;
 use rusty_kafka::raft::store::Store;
+use rusty_kafka::raft::{Members, Raft};
 use rusty_kafka::server;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
-use tokio::task::block_in_place;
+use tokio::task::{JoinHandle, block_in_place};
 use tokio::time::sleep;
 use uuid::Uuid;
 
@@ -50,12 +53,22 @@ struct Nodes {
     running: BTreeMap<i32, (Runtime, u16)>,
     /// Where to find the running ones, for tasks at work while that changes.
     ports: Ports,
+    /// How often preferred leaders get their partitions back.
+    rebalance: Duration,
+    /// Those that are to join a cluster that exists.
+    joining: Vec<i32>,
+    /// Why nodes could not go on.
+    failures: Arc<Mutex<BTreeMap<i32, String>>>,
 }
 
 type Ports = Arc<Mutex<BTreeMap<i32, u16>>>;
 
 impl Nodes {
     async fn start() -> Self {
+        Self::start_with(Duration::ZERO).await
+    }
+
+    async fn start_with(rebalance: Duration) -> Self {
         let mut listeners = Vec::new();
         for _ in 0..3 {
             listeners.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -67,6 +80,9 @@ impl Nodes {
             dir: tempfile::tempdir().unwrap(),
             running: BTreeMap::new(),
             ports: Ports::default(),
+            rebalance,
+            joining: Vec::new(),
+            failures: Arc::default(),
         };
         nodes.run(&[1, 2, 3]).await;
         nodes
@@ -76,15 +92,59 @@ impl Nodes {
         self.dir.path().join(id.to_string())
     }
 
+    /// Has a node without data join, new or not.
+    async fn add(&mut self, id: i32) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.addresses.insert(id, listener.local_addr().unwrap().to_string());
+        drop(listener);
+        self.joining.push(id);
+        self.run(&[id]).await;
+    }
+
+    /// Starts a node that is expected to give up, and tells why it did.
+    async fn fail(&mut self, id: i32) -> String {
+        self.failures.lock().unwrap().remove(&id);
+        let (runtime, _) = self.spawn(id);
+        let reason = self.failure(id).await;
+        runtime.shutdown_background();
+        reason
+    }
+
+    async fn failure(&self, id: i32) -> String {
+        let start = Instant::now();
+        loop {
+            if let Some(reason) = self.failures.lock().unwrap().get(&id) {
+                return reason.clone();
+            }
+            assert!(start.elapsed() < PATIENCE, "node {id} does not give up");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn spawn(&self, id: i32) -> (Runtime, tokio::sync::oneshot::Receiver<u16>) {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+        let runtime = runtime.unwrap();
+        // The others need not know about it in advance.
+        let mut nodes = self.addresses.clone();
+        nodes.retain(|other, _| *other == id || !self.joining.contains(other) || self.joining.contains(&id));
+        let config = Config {
+            id,
+            nodes,
+            join: self.joining.contains(&id),
+            tick: Duration::from_millis(20),
+            rebalance: self.rebalance,
+        };
+        let node = run_node(config, self.dir(id), Arc::clone(&self.failures));
+        let (ready, port) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move { node(ready).await });
+        (runtime, port)
+    }
+
     /// Starts nodes and waits until they accept clients.
     async fn run(&mut self, ids: &[i32]) {
         let mut starting = Vec::new();
         for id in ids {
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
-            let runtime = runtime.unwrap();
-            let node = run_node(*id, self.addresses.clone(), self.dir(*id));
-            let (ready, port) = tokio::sync::oneshot::channel();
-            runtime.spawn(async move { node(ready).await });
+            let (runtime, port) = self.spawn(*id);
             starting.push((*id, runtime, port));
         }
         for (id, runtime, port) in starting {
@@ -137,30 +197,34 @@ impl Drop for Nodes {
 type Ready = tokio::sync::oneshot::Sender<u16>;
 
 fn run_node(
-    id: i32,
-    nodes: BTreeMap<i32, String>,
+    config: Config,
     dir: PathBuf,
+    failures: Arc<Mutex<BTreeMap<i32, String>>>,
 ) -> impl FnOnce(Ready) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
     move |ready| {
         Box::pin(async move {
+            let id = config.id;
             // What was running here before may need a moment to let go.
             let listener = loop {
-                match TcpListener::bind(&nodes[&id]).await {
+                match TcpListener::bind(&config.nodes[&id]).await {
                     Ok(listener) => break listener,
                     Err(_) => sleep(Duration::from_millis(20)).await,
                 }
             };
             let catalog = loop {
-                match Catalog::open_member(&dir, defaults(), id, nodes.keys().copied()) {
+                match Catalog::open_member(&dir, defaults(), id) {
                     Ok(catalog) => break Arc::new(catalog),
                     Err(e) if format!("{e:#}").contains("in use") => sleep(Duration::from_millis(20)).await,
                     Err(e) => panic!("{e:#}"),
                 }
             };
-            let config = Config { id, nodes, tick: Duration::from_millis(20) };
             let cluster = Cluster::open(&dir, config, Arc::clone(&catalog)).unwrap();
             let calls = cluster.calls();
-            tokio::spawn(async move { panic!("node {id} failed: {:#}", cluster.run(listener).await) });
+            tokio::spawn(async move {
+                let reason = format!("{:#}", cluster.run(listener).await);
+                println!("node {id} gave up: {reason}");
+                failures.lock().unwrap().insert(id, reason);
+            });
 
             let clients = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = clients.local_addr().unwrap().port();
@@ -236,7 +300,14 @@ async fn set_retention(c: &mut Client, topic: &str, value: &str) -> i16 {
 }
 
 async fn set_config(c: &mut Client, topic: &str, key: &str, value: &str) -> i16 {
-    let config = AlterableConfig::default().with_name(s(key)).with_value(Some(s(value)));
+    alter_config(c, topic, AlterableConfig::default().with_name(s(key)).with_value(Some(s(value)))).await
+}
+
+async fn remove_config(c: &mut Client, topic: &str, key: &str) -> i16 {
+    alter_config(c, topic, AlterableConfig::default().with_name(s(key)).with_config_operation(1)).await
+}
+
+async fn alter_config(c: &mut Client, topic: &str, config: AlterableConfig) -> i16 {
     let resource = AlterConfigsResource::default()
         .with_resource_type(2)
         .with_resource_name(s(topic))
@@ -333,6 +404,9 @@ async fn any_node_can_change_what_all_nodes_know() {
     let refused = ResponseError::InvalidTopicException.code();
     assert_eq!(write(&mut c, OFFSETS, 0, "x").await, refused);
     assert_eq!(set_retention(&mut c, OFFSETS, "1").await, refused);
+    assert_eq!(remove_config(&mut c, OFFSETS, "min.insync.replicas").await, refused);
+    // Kafka's tool for moving partitions does this at the end.
+    assert_eq!(remove_config(&mut c, OFFSETS, "leader.replication.throttled.replicas").await, 0);
     assert_eq!(try_create(&mut c, &creation("__transaction_state", 1)).await, refused);
     let request = DeleteTopicsRequest::default().with_topic_names(vec![name(OFFSETS)]);
     assert_eq!(c.call(&request, 5).await.responses[0].error_code, refused);
@@ -391,7 +465,7 @@ async fn a_majority_carries_on_and_the_others_catch_up() {
     for id in 1..=3 {
         // Without snapshots, the files would only ever grow.
         let (_, saved) = Store::open::<Proposal, Metadata>(&nodes.dir(id)).unwrap();
-        let snapshot = Raft::new(id, &[1, 2, 3], saved, 1).ready().snapshot;
+        let snapshot = Raft::new(id, &Members::new(), saved, 1).ready().snapshot;
         assert!(snapshot.is_some_and(|s| s.index >= 100), "node {id} has no recent snapshot");
     }
     nodes.run(&[1, 2, 3]).await;
@@ -666,7 +740,7 @@ const SPREAD: i32 = 6;
 /// Runs transactions that write their number to every partition of "t" and commit
 /// it for a group, until told to stop. Every third one is aborted. Returns the numbers
 /// of the others.
-async fn transact(mut c: Persistent, id: String, stop: Arc<AtomicBool>) -> Vec<i64> {
+async fn transact(mut c: Persistent, id: String, stop: Arc<AtomicBool>, done: Arc<AtomicI64>) -> Vec<i64> {
     let tid = || TransactionalId(s(&id));
     let request = InitProducerIdRequest::default()
         .with_transactional_id(Some(tid()))
@@ -674,7 +748,9 @@ async fn transact(mut c: Persistent, id: String, stop: Arc<AtomicBool>) -> Vec<i
     let r = c.insist(Place::Coordinator(1, &id), &request, 5, |r| r.error_code).await;
     let mut producer = (r.producer_id, r.producer_epoch);
     let mut committed = Vec::new();
+    let mut longest = Duration::ZERO;
     for number in 0.. {
+        let start = Instant::now();
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -708,7 +784,10 @@ async fn transact(mut c: Persistent, id: String, stop: Arc<AtomicBool>) -> Vec<i
         if commit {
             committed.push(number);
         }
+        longest = longest.max(start.elapsed());
+        done.fetch_add(1, Ordering::Relaxed);
     }
+    println!("{id}: {} transactions, the longest took {longest:?}", done.load(Ordering::Relaxed));
     committed
 }
 
@@ -788,20 +867,74 @@ async fn a_commit_reaches_partitions_that_are_away() {
     assert_eq!(c.committed("t", 0).await, ["v"]);
 }
 
+/// Clients that write, commit and take part in a group until told to stop.
+struct Load {
+    stop: Arc<AtomicBool>,
+    workers: Vec<JoinHandle<Vec<i64>>>,
+    /// How many transactions each worker has completed.
+    done: Vec<Arc<AtomicI64>>,
+    member: JoinHandle<i64>,
+}
+
+impl Load {
+    async fn start(nodes: &Nodes) -> Self {
+        let mut request = creation("t", SPREAD);
+        request.topics[0].replication_factor = 3;
+        let mut c = nodes.client(1).await;
+        assert_eq!(try_create(&mut c, &request).await, 0);
+        assert_eq!(set_config(&mut c, "t", "min.insync.replicas", "2").await, 0);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let done: Vec<_> = (0..4).map(|_| Arc::new(AtomicI64::new(0))).collect();
+        let worker = |(i, done): (usize, &Arc<AtomicI64>)| {
+            let (stop, done) = (Arc::clone(&stop), Arc::clone(done));
+            tokio::spawn(transact(Persistent::new(nodes), format!("tx{i}"), stop, done))
+        };
+        let workers = done.iter().enumerate().map(worker).collect();
+        let member = tokio::spawn(take_part(Persistent::new(nodes), "g", Arc::clone(&stop)));
+        Self { stop, workers, done, member }
+    }
+
+    /// Waits until each worker has completed some more transactions.
+    async fn go_on(&self) {
+        for done in &self.done {
+            let (before, start) = (done.load(Ordering::Relaxed), Instant::now());
+            while done.load(Ordering::Relaxed) < before + 6 {
+                assert!(start.elapsed() < PATIENCE, "transactions do not go on");
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    /// Stops them and checks that everything they were told is still true.
+    async fn finish(self, nodes: &Nodes) {
+        self.stop.store(true, Ordering::Relaxed);
+        let mut c = Persistent::new(nodes);
+        let mut expected = BTreeMap::new();
+        for (i, worker) in self.workers.into_iter().enumerate() {
+            let id = format!("tx{i}");
+            let numbers = worker.await.unwrap();
+            assert!(numbers.len() > 10, "{numbers:?}");
+            assert_eq!(c.offset(&id).await, *numbers.last().unwrap());
+            expected.insert(id.clone(), numbers.iter().map(|n| format!("{id}-{n}")).collect::<Vec<_>>());
+        }
+        let offset = self.member.await.unwrap();
+        assert!(offset > 10);
+        assert_eq!(c.offset("g").await, offset);
+        for partition in 0..SPREAD {
+            let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for value in c.committed("t", partition).await {
+                found.entry(value.split('-').next().unwrap().to_owned()).or_default().push(value);
+            }
+            assert_eq!(found, expected, "partition {partition}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn groups_and_transactions_outlive_their_coordinators() {
-    let mut nodes = Nodes::start().await;
-    let mut request = creation("t", SPREAD);
-    request.topics[0].replication_factor = 3;
-    let mut c = nodes.client(1).await;
-    assert_eq!(try_create(&mut c, &request).await, 0);
-    assert_eq!(set_config(&mut c, "t", "min.insync.replicas", "2").await, 0);
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let workers: Vec<_> = (0..4)
-        .map(|i| tokio::spawn(transact(Persistent::new(&nodes), format!("tx{i}"), Arc::clone(&stop))))
-        .collect();
-    let member = tokio::spawn(take_part(Persistent::new(&nodes), "g", Arc::clone(&stop)));
+    let mut nodes = Nodes::start_with(Duration::from_millis(700)).await;
+    let load = Load::start(&nodes).await;
     for round in 0..6u64 {
         sleep(Duration::from_millis(500 + round * 77)).await;
         let id = 1 + (round % 3) as i32;
@@ -815,25 +948,248 @@ async fn groups_and_transactions_outlive_their_coordinators() {
             })
             .await;
     }
-    stop.store(true, Ordering::Relaxed);
+    load.finish(&nodes).await;
+}
 
-    let mut c = Persistent::new(&nodes);
-    let mut expected = BTreeMap::new();
-    for (i, worker) in workers.into_iter().enumerate() {
-        let id = format!("tx{i}");
-        let numbers = worker.await.unwrap();
-        assert!(numbers.len() > 10, "{numbers:?}");
-        assert_eq!(c.offset(&id).await, *numbers.last().unwrap());
-        expected.insert(id.clone(), numbers.iter().map(|n| format!("{id}-{n}")).collect::<Vec<_>>());
+/// Has all partitions of a topic move, and returns the error of each.
+async fn reassign(c: &mut Client, topic: &str, targets: Vec<Option<Vec<i32>>>) -> Vec<i16> {
+    let partitions = (0..).zip(targets).map(|(i, target)| {
+        ReassignablePartition::default()
+            .with_partition_index(i)
+            .with_replicas(target.map(|nodes| nodes.into_iter().map(BrokerId).collect()))
+    });
+    let topic = ReassignableTopic::default().with_name(name(topic)).with_partitions(partitions.collect());
+    let request = AlterPartitionReassignmentsRequest::default().with_topics(vec![topic]);
+    let r = c.call(&request, 0).await;
+    r.responses[0].partitions.iter().map(|p| p.error_code).collect()
+}
+
+async fn elect(c: &mut Client, wanted: Option<(&str, i32)>) -> Vec<(i32, i16)> {
+    let wanted = wanted.map(|(topic, partition)| {
+        vec![
+            elect_leaders_request::TopicPartitions::default()
+                .with_topic(name(topic))
+                .with_partitions(vec![partition]),
+        ]
+    });
+    let request = ElectLeadersRequest::default().with_topic_partitions(wanted).with_timeout_ms(10_000);
+    let r = c.call(&request, 2).await;
+    assert_eq!(r.error_code, 0);
+    let results = r.replica_election_results.iter().flat_map(|t| &t.partition_result);
+    results.map(|p| (p.partition_id, p.error_code)).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preferred_leaders_get_their_partitions_back() {
+    let mut nodes = Nodes::start().await;
+    let mut request = creation("t", 3);
+    request.topics[0].replication_factor = 3;
+    assert_eq!(try_create(&mut nodes.client(1).await, &request).await, 0);
+    let before = leaders(&nodes.agree(|m| topic(m, "t").is_some()).await, "t");
+    let lost = before.iter().position(|leader| *leader == 2).unwrap() as i32;
+    let mut c = nodes.client(1).await;
+    assert_eq!(elect(&mut c, None).await, []);
+    let not_needed = ResponseError::ElectionNotNeeded.code();
+    assert_eq!(elect(&mut c, Some(("t", lost))).await, [(lost, not_needed)]);
+    let unknown = ResponseError::UnknownTopicOrPartition.code();
+    assert_eq!(elect(&mut c, Some(("t", 3))).await, [(3, unknown)]);
+    assert_eq!(elect(&mut c, Some(("nope", 0))).await, [(0, unknown)]);
+
+    nodes.kill(2);
+    nodes.agree(|m| leaders(m, "t").iter().all(|leader| [1, 3].contains(leader))).await;
+    let unavailable = ResponseError::PreferredLeaderNotAvailable.code();
+    assert_eq!(elect(&mut c, None).await, [(lost, unavailable)]);
+    nodes.run(&[2]).await;
+    let in_sync = |m: &MetadataResponse| {
+        topic(m, "t").is_some_and(|t| t.partitions.iter().all(|p| p.isr_nodes.len() == 3))
+    };
+    // Nothing happens by itself here.
+    assert_ne!(leaders(&nodes.agree(in_sync).await, "t"), before);
+    assert_eq!(elect(&mut c, None).await, [(lost, 0)]);
+    assert_eq!(leaders(&nodes.metadata(1).await, "t"), before);
+
+    (1..=3).for_each(|id| nodes.kill(id));
+    nodes.rebalance = Duration::from_millis(300);
+    nodes.run(&[1, 2, 3]).await;
+    nodes.agree(in_sync).await;
+    nodes.kill(2);
+    nodes.agree(|m| !leaders(m, "t").contains(&2)).await;
+    nodes.run(&[2]).await;
+    nodes.agree(|m| leaders(m, "t") == before).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moves_are_checked_and_can_be_given_up() {
+    let mut nodes = Nodes::start().await;
+    let mut request = creation("t", 1);
+    request.topics[0].assignments =
+        vec![CreatableReplicaAssignment::default().with_broker_ids(vec![BrokerId(1), BrokerId(2)])];
+    let mut c = nodes.client(1).await;
+    assert_eq!(try_create(&mut c, &request).await, 0);
+    let mut written = Vec::new();
+    for i in 0..20 {
+        written.push(i.to_string());
+        assert_eq!(write(&mut c, "t", 0, &written[i]).await, 0);
     }
-    let offset = member.await.unwrap();
-    assert!(offset > 10);
-    assert_eq!(c.offset("g").await, offset);
-    for partition in 0..SPREAD {
-        let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for value in c.committed("t", partition).await {
-            found.entry(value.split('-').next().unwrap().to_owned()).or_default().push(value);
+    let bad = ResponseError::InvalidReplicaAssignment.code();
+    for target in [vec![], vec![1, 1], vec![1, 4]] {
+        assert_eq!(reassign(&mut c, "t", vec![Some(target)]).await, [bad]);
+    }
+    assert_eq!(reassign(&mut c, "t", vec![None]).await, [ResponseError::NoReassignmentInProgress.code()]);
+    let targets = vec![Some(vec![1, 2]), Some(vec![1])];
+    assert_eq!(reassign(&mut c, "t", targets).await, [0, ResponseError::UnknownTopicOrPartition.code()]);
+
+    // Node 3 cannot get the data while it is down, and until it does nothing is lost.
+    let ongoing = ListPartitionReassignmentsRequest::default().with_topics(None);
+    nodes.kill(3);
+    assert_eq!(reassign(&mut c, "t", vec![Some(vec![3, 2])]).await, [0]);
+    let r = c.call(&ongoing, 0).await;
+    let p = &r.topics[0].partitions[0];
+    let list = |nodes: &[BrokerId]| nodes.iter().map(|n| n.0).collect::<Vec<_>>();
+    assert_eq!(
+        (list(&p.replicas), list(&p.adding_replicas), list(&p.removing_replicas)),
+        (vec![3, 2, 1], vec![3], vec![1])
+    );
+    assert_eq!(write(&mut c, "t", 0, "during").await, 0);
+    written.push("during".into());
+    assert_eq!(reassign(&mut c, "t", vec![None]).await, [0]);
+    assert!(c.call(&ongoing, 0).await.topics.is_empty());
+
+    assert_eq!(reassign(&mut c, "t", vec![Some(vec![3])]).await, [0]);
+    nodes.run(&[3]).await;
+    let placed = |m: &MetadataResponse| topic(m, "t").is_some_and(|t| t.partitions[0].replica_nodes == [3]);
+    let m = nodes.agree(placed).await;
+    assert_eq!(state(&m, "t"), Some((3, 1)));
+    assert_eq!(read_all(&mut nodes.client(3).await, "t").await, written);
+    let gone = ResponseError::NotLeaderOrFollower.code();
+    assert_eq!(read(&mut c, "t", 0).await, Err(gone));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partitions_move_while_they_are_used() {
+    let nodes = Nodes::start().await;
+    let load = Load::start(&nodes).await;
+    nodes.agree(|m| m.topics.len() == 3).await;
+    let ongoing = ListPartitionReassignmentsRequest::default().with_topics(None);
+    for round in 0..30i32 {
+        let mut c = nodes.client(1 + round % 3).await;
+        for topic in nodes.metadata(1).await.topics {
+            let target = |i: i32| {
+                let first = i + round;
+                (0..2 + i % 2).map(|k| 1 + (first + k) % 3).collect()
+            };
+            let targets: Vec<_> = (0..topic.partitions.len() as i32).map(|i| Some(target(i))).collect();
+            let expected = vec![0; targets.len()];
+            assert_eq!(reassign(&mut c, topic.name.unwrap().as_str(), targets).await, expected);
         }
-        assert_eq!(found, expected, "partition {partition}");
+        sleep(Duration::from_millis(200)).await;
+        let start = Instant::now();
+        // Half the time the next move does not wait for this one.
+        while round % 2 == 1 && !c.call(&ongoing, 0).await.topics.is_empty() {
+            assert!(start.elapsed() < PATIENCE, "the moves do not end");
+            sleep(Duration::from_millis(20)).await;
+        }
     }
+    load.finish(&nodes).await;
+}
+
+async fn unregister(c: &mut Client, id: i32) -> i16 {
+    c.call(&UnregisterBrokerRequest::default().with_broker_id(BrokerId(id)), 0).await.error_code
+}
+
+/// Has nodes `to` take the place of `from`, one for one, in all partitions.
+async fn replace(nodes: &Nodes, asked: i32, from: i32, to: i32) {
+    let mut c = nodes.client(asked).await;
+    for topic in nodes.metadata(asked).await.topics {
+        let target = |p: &metadata_response::MetadataResponsePartition| {
+            let replicas = p.replica_nodes.iter().map(|n| if n.0 == from { to } else { n.0 });
+            Some(replicas.collect::<Vec<_>>())
+        };
+        let mut partitions = topic.partitions;
+        partitions.sort_by_key(|p| p.partition_index);
+        let targets: Vec<_> = partitions.iter().map(target).collect();
+        let expected = vec![0; targets.len()];
+        assert_eq!(reassign(&mut c, topic.name.unwrap().as_str(), targets).await, expected);
+    }
+    let ongoing = ListPartitionReassignmentsRequest::default().with_topics(None);
+    let start = Instant::now();
+    while !c.call(&ongoing, 0).await.topics.is_empty() {
+        assert!(start.elapsed() < PATIENCE, "the moves do not end");
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nodes_come_and_go() {
+    let mut nodes = Nodes::start().await;
+    let mut request = creation("t", 1);
+    request.topics[0].assignments =
+        vec![CreatableReplicaAssignment::default().with_broker_ids(vec![BrokerId(1), BrokerId(2)])];
+    let mut c = nodes.client(1).await;
+    assert_eq!(try_create(&mut c, &request).await, 0);
+    assert_eq!(write(&mut c, "t", 0, "0").await, 0);
+
+    nodes.add(4).await;
+    let brokers = |m: &MetadataResponse| {
+        let mut ids: Vec<_> = m.brokers.iter().map(|b| b.node_id.0).collect();
+        ids.sort_unstable();
+        ids
+    };
+    nodes.agree(|m| brokers(m) == [1, 2, 3, 4]).await;
+    let mut c = nodes.client(2).await;
+    assert_eq!(unregister(&mut c, 9).await, ResponseError::BrokerIdNotRegistered.code());
+    assert_eq!(unregister(&mut c, 1).await, ResponseError::InvalidRequest.code(), "it has a partition");
+
+    // One that has lost its data must not take part as if nothing had happened.
+    nodes.kill(3);
+    std::fs::remove_dir_all(nodes.dir(3)).unwrap();
+    nodes.joining.push(3);
+    let reason = nodes.fail(3).await;
+    assert!(reason.contains("unregister it first"), "{reason}");
+    assert_eq!(unregister(&mut c, 3).await, 0);
+    // The attempt before may have left something.
+    std::fs::remove_dir_all(nodes.dir(3)).unwrap();
+    nodes.add(3).await;
+    nodes.agree(|m| brokers(m) == [1, 2, 3, 4]).await;
+
+    // A running node learns that it was removed, and does not get back in with its data.
+    replace(&nodes, 2, 1, 4).await;
+    assert_eq!(unregister(&mut c, 1).await, 0);
+    let reason = nodes.failure(1).await;
+    assert!(reason.contains("was removed"), "{reason}");
+    nodes.kill(1);
+    nodes.agree(|m| brokers(m) == [2, 3, 4]).await;
+    let reason = nodes.fail(1).await;
+    assert!(reason.contains("was removed"), "{reason}");
+
+    // The others remember all of this, and the new ones count.
+    for id in [2, 3, 4] {
+        nodes.kill(id);
+    }
+    nodes.run(&[2, 3, 4]).await;
+    nodes.agree(|m| brokers(m) == [2, 3, 4] && state(m, "t").is_some_and(|(_, isr)| isr == 2)).await;
+    nodes.kill(2);
+    nodes.agree(|m| brokers(m) == [3, 4] && state(m, "t") == Some((4, 1))).await;
+    let mut c = nodes.client(4).await;
+    assert_eq!(write(&mut c, "t", 0, "1").await, 0);
+    assert_eq!(read_all(&mut c, "t").await, ["0", "1"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn all_nodes_are_replaced_while_they_are_used() {
+    let mut nodes = Nodes::start().await;
+    let load = Load::start(&nodes).await;
+    nodes.agree(|m| m.topics.len() == 3).await;
+    for old in 1..=3 {
+        let new = old + 3;
+        nodes.add(new).await;
+        replace(&nodes, new, old, new).await;
+        assert_eq!(unregister(&mut nodes.client(new).await, old).await, 0);
+        nodes.failure(old).await;
+        nodes.kill(old);
+        load.go_on().await;
+    }
+    let m = nodes.agree(|m| m.brokers.len() == 3).await;
+    assert!(m.topics.iter().flat_map(|t| &t.partitions).all(|p| p.replica_nodes.iter().all(|n| n.0 > 3)));
+    load.finish(&nodes).await;
 }

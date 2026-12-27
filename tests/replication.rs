@@ -41,11 +41,24 @@ struct Node {
     outstanding: Option<(Uuid, i32, i32)>,
     /// How far its confirmed records have been compared.
     checked: i64,
+    /// Counts the logs that it began, one each time that the partition moves here.
+    logs: u32,
+}
+
+/// What a follower asks a leader for.
+struct Question {
+    follower: i32,
+    leader: i32,
+    session: Uuid,
+    logs: u32,
+    epoch: i32,
+    at: Position,
 }
 
 struct Fetch {
     follower: i32,
     session: Uuid,
+    logs: u32,
     epoch: i32,
     at: Position,
     answer: Answer,
@@ -70,6 +83,7 @@ struct Simulation {
     commands: Vec<(Uuid, Command)>,
     /// Where in the history they were carried out.
     done: HashMap<Uuid, usize>,
+    questions: Vec<Question>,
     fetches: Vec<Fetch>,
     producers: Vec<Producer>,
     /// All that was ever confirmed.
@@ -138,7 +152,7 @@ impl Simulation {
             log.retire();
             let session = Uuid::new_v4();
             state.apply(&register(id, session)).unwrap();
-            let node = Node { dir, log: Some(log), session, view: 0, outstanding: None, checked: 0 };
+            let node = Node { dir, log: Some(log), session, view: 0, outstanding: None, checked: 0, logs: 0 };
             nodes.insert(id, node);
         }
         let create = Command::Create {
@@ -161,6 +175,7 @@ impl Simulation {
             nodes,
             commands: vec![],
             done: HashMap::new(),
+            questions: vec![],
             fetches: vec![],
             producers: vec![producer(), producer()],
             truth: BTreeMap::new(),
@@ -210,8 +225,23 @@ impl Simulation {
         let state = &self.history[index];
         let node = self.nodes.get_mut(&id).unwrap();
         node.view = index;
-        let Some(log) = &node.log else { return };
+        if node.log.is_none() {
+            return;
+        }
         let b = &state.brokers[&id];
+        if !Self::placement(state).replicas.contains(&id) {
+            // An empty log that takes no part stands for none.
+            node.log = None;
+            fs::remove_dir_all(&node.dir).unwrap();
+            let log = Partition::new(Log::create(&node.dir, LIMITS).unwrap());
+            log.retire();
+            node.log = Some(log);
+            node.logs += 1;
+            node.checked = 0;
+            node.outstanding = None;
+            return;
+        }
+        let log = node.log.as_ref().unwrap();
         if b.up && b.session == node.session {
             log.assign(id, Self::placement(state), now);
         } else {
@@ -239,6 +269,12 @@ impl Simulation {
             if after.isr.len() < before.isr.len() && matches!(command, Command::Isr { .. }) {
                 self.note("left behind");
             }
+            if matches!(command, Command::Elect { .. }) && after != before {
+                self.note("returned");
+            }
+            if before.is_moving() && !after.is_moving() {
+                self.note(if matches!(command, Command::Move { .. }) { "given up" } else { "moved" });
+            }
             self.history.push(state);
         }
         self.done.insert(id, self.history.len() - 1);
@@ -259,14 +295,22 @@ impl Simulation {
     }
 
     /// The follower asks whom it takes to be the leader.
-    fn fetch(&mut self, id: i32) {
-        let (follower, now) = (&self.nodes[&id], self.instant());
+    fn ask(&mut self, id: i32) {
+        let follower = &self.nodes[&id];
         let Some(log) = &follower.log else { return };
         let placement = Self::placement(&self.history[follower.view]);
         let Some(leader) = placement.leader.filter(|l| *l != id) else { return };
         let Some(at) = log.position(placement.epoch) else { return };
-        let (epoch, session) = (placement.epoch, follower.session);
+        let (session, logs, epoch) = (follower.session, follower.logs, placement.epoch);
+        self.questions.push(Question { follower: id, leader, session, logs, epoch, at });
+    }
 
+    fn answer(&mut self, i: usize) {
+        if i >= self.questions.len() {
+            return;
+        }
+        let Question { follower: id, leader, session, logs, epoch, at } = self.questions.swap_remove(i);
+        let now = self.instant();
         let leader = &self.nodes[&leader];
         let Some(log) = &leader.log else { return };
         let state = &self.history[leader.view];
@@ -282,7 +326,7 @@ impl Simulation {
                 Answer::TooOld { .. } => self.note("too old"),
                 Answer::Records { .. } => {}
             }
-            self.fetches.push(Fetch { follower: id, session, epoch, at, answer });
+            self.fetches.push(Fetch { follower: id, session, logs, epoch, at, answer });
         }
     }
 
@@ -293,9 +337,24 @@ impl Simulation {
         let i = self.random(self.fetches.len());
         let f = self.fetches.swap_remove(i);
         let node = &self.nodes[&f.follower];
-        if let Some(log) = node.log.as_ref().filter(|_| node.session == f.session) {
+        let same = (node.session, node.logs) == (f.session, f.logs);
+        if let Some(log) = node.log.as_ref().filter(|_| same) {
             log.follow(f.epoch, f.at, f.answer).unwrap();
         }
+    }
+
+    /// Asks for a move to some of the nodes in some order, or for an end to it.
+    fn reassign(&mut self) {
+        let target = (self.random(5) > 0).then(|| {
+            let mut nodes = vec![1, 2, 3];
+            let mut target = Vec::new();
+            for _ in 0..[1, 2, 2, 3, 3, 3][self.random(6)] {
+                let i = self.random(nodes.len());
+                target.push(nodes.swap_remove(i));
+            }
+            target
+        });
+        self.propose(Command::Move { topic: TOPIC, partition: 0, target });
     }
 
     fn watch_followers(&mut self, id: i32) {
@@ -433,10 +492,26 @@ impl Simulation {
 
     fn step(&mut self) {
         self.now += Duration::from_millis(10);
+        // This does not last long with so many crashes.
+        let p = Self::placement(self.history.last().unwrap());
+        let could_return = p.leader != Some(p.replicas[0]) && p.isr.contains(&p.replicas[0]);
+        if could_return && self.random(20) == 0 {
+            self.propose(Command::Elect { partitions: vec![(TOPIC, 0)] });
+        }
         let id = 1 + self.random(3) as i32;
         match self.random(100) {
-            0..25 => self.fetch(id),
-            25..50 => self.receive(),
+            0..25 => {
+                self.ask(id);
+                // Few are late, but those may be very late.
+                if self.random(10) > 0 {
+                    self.answer(self.questions.len().saturating_sub(1));
+                }
+            }
+            25 => {
+                let i = self.random(self.questions.len().max(1));
+                self.answer(i);
+            }
+            26..50 => self.receive(),
             50..64 => {
                 let i = self.random(2);
                 self.produce(i);
@@ -456,11 +531,17 @@ impl Simulation {
             98 => {
                 // Nobody can tell a slow node from one that is down.
                 let session = self.nodes[&id].session;
-                if self.random(3) == 0 {
-                    self.propose(Command::Down { node: id, session });
+                match self.random(3) {
+                    0 => drop(self.propose(Command::Down { node: id, session })),
+                    1 => drop(self.propose(Command::Elect { partitions: vec![(TOPIC, 0)] })),
+                    _ => {}
                 }
             }
-            _ => self.nodes.get_mut(&id).unwrap().outstanding = None,
+            _ => match self.random(8) {
+                0 => self.nodes.get_mut(&id).unwrap().outstanding = None,
+                1..6 => drop(self.propose(Command::Elect { partitions: vec![(TOPIC, 0)] })),
+                _ => self.reassign(),
+            },
         }
         (1..=3).for_each(|id| self.check(id));
     }
@@ -486,7 +567,10 @@ impl Simulation {
                     self.deliver();
                 }
                 self.learn(id, self.history.len() - 1);
-                self.fetch(id);
+                self.ask(id);
+                while !self.questions.is_empty() {
+                    self.answer(0);
+                }
                 while !self.fetches.is_empty() {
                     self.receive();
                 }
@@ -494,17 +578,18 @@ impl Simulation {
                 self.check(id);
             }
             let p = Self::placement(self.history.last().unwrap());
-            let positions: HashSet<_> =
-                self.nodes.values().map(|n| n.log.as_ref().unwrap().log().end_offset()).collect();
+            let logs = p.replicas.iter().map(|id| self.nodes[id].log.as_ref().unwrap());
+            let positions: HashSet<_> = logs.map(|log| log.log().end_offset()).collect();
             let leader = p.leader.and_then(|l| self.nodes[&l].log.as_ref());
             let done = leader.is_some_and(|l| Some(&l.log().high_watermark()) == positions.iter().next());
-            if p.isr.len() == 3 && positions.len() == 1 && done {
+            if p.isr.len() == p.replicas.len() && !p.is_moving() && positions.len() == 1 && done {
                 break;
             }
         }
         (1..=3).for_each(|id| self.check(id));
         let mut logs = Vec::new();
-        for node in self.nodes.values_mut() {
+        for id in Self::placement(self.history.last().unwrap()).replicas.clone() {
+            let node = self.nodes.get_mut(&id).unwrap();
             node.log = None;
             let log = Partition::new(Log::open(&node.dir, LIMITS).unwrap());
             let start = log.log().start_offset();
@@ -580,9 +665,18 @@ fn nothing_confirmed_is_ever_lost() {
     });
     println!("{total:?}");
     // Otherwise the simulation would prove little.
-    for event in
-        ["elections", "joined", "left behind", "diverged", "too old", "crashes", "power cuts", "deleted"]
-    {
+    for event in [
+        "elections",
+        "joined",
+        "left behind",
+        "diverged",
+        "too old",
+        "crashes",
+        "power cuts",
+        "deleted",
+        "returned",
+        "moved",
+    ] {
         assert!(
             total.get(event).is_some_and(|n| u64::from(*n) > seeds / 10),
             "{event}: too few in {total:?}"

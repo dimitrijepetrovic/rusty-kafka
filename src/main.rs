@@ -34,14 +34,23 @@ struct Args {
     advertise: Option<String>,
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(0..))]
     node_id: i32,
-    /// All nodes of the cluster, as id=host:port,id=host:port. They use these addresses
-    /// among themselves, without authentication or encryption. All need the same list and
-    /// the same defaults for topics
+    /// The nodes of the cluster, as id=host:port,id=host:port. They use these addresses
+    /// among themselves, without authentication or encryption. A new cluster consists of
+    /// these, and all need the same list. Later, changes to it only matter for addresses.
+    /// All nodes need the same defaults for topics
     #[arg(long, value_parser = parse_nodes)]
     cluster: Option<Nodes>,
+    /// Have a node without data join a cluster that exists. --cluster has to list it and at
+    /// least one of the others. Has no effect once it has joined
+    #[arg(long, requires = "cluster")]
+    join: bool,
     /// Address to listen on for other nodes, if different from the one in --cluster
     #[arg(long, requires = "cluster")]
     peer_listen: Option<String>,
+    /// How often partitions go back to their preferred leaders, for example after a failure.
+    /// 0 for never
+    #[arg(long, default_value_t = 300_000)]
+    leader_rebalance_interval_ms: u32,
     /// Partitions for topics created without a count
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(i32).range(1..))]
     num_partitions: i32,
@@ -136,8 +145,10 @@ async fn main() -> anyhow::Result<()> {
         let Some(own) = nodes.get(&id) else { bail!("--cluster has no node {id}, which this is") };
         let own = args.peer_listen.as_ref().unwrap_or(own);
         let listener = TcpListener::bind(own).await.with_context(|| format!("binding {own}"))?;
-        let catalog = Arc::new(Catalog::open_member(&args.data_dir, defaults, id, nodes.keys().copied())?);
-        let config = cluster::Config { id, nodes, tick: Duration::from_millis(100) };
+        let catalog = Arc::new(Catalog::open_member(&args.data_dir, defaults, id)?);
+        let rebalance = Duration::from_millis(args.leader_rebalance_interval_ms.into());
+        let tick = Duration::from_millis(100);
+        let config = cluster::Config { id, nodes, join: args.join, tick, rebalance };
         let member = Cluster::open(&args.data_dir, config, Arc::clone(&catalog))?;
         calls = member.calls();
         cluster.spawn(member.run(listener));

@@ -36,6 +36,7 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+use crate::calls::join_all;
 use crate::catalog::{ApiError, Catalog, Topic};
 use crate::config::CLEANUP_POLICY;
 use crate::group::{Client, Group, Saved, State, join_error, sync_error};
@@ -319,6 +320,11 @@ impl Inner {
     }
 }
 
+/// Drops what no transaction can have, as their ids are not empty.
+fn no_effect(group: &str) -> Change<Memory> {
+    vec![(Name::Pending(group.to_owned(), String::new(), (Uuid::nil(), 0)), None)]
+}
+
 fn pending(group: &str, transaction: &str, offsets: Vec<(Key, Committed)>) -> Change<Memory> {
     let name = |key| Name::Pending(group.to_owned(), transaction.to_owned(), key);
     offsets.into_iter().map(|(key, c)| (name(key), Some(Value::Committed(c)))).collect()
@@ -509,7 +515,13 @@ impl Broker {
                     other == name && matches!(newer, Some(Value::Committed(n)) if n.time > c.time)
                 })
             });
-            block_in_place(|| inner.store.append(change))?
+            block_in_place(|| {
+                if change.is_empty() {
+                    inner.store.assure(no_effect(group))
+                } else {
+                    inner.store.append(change)
+                }
+            })?
         };
         ticket.confirmed().await
     }
@@ -742,25 +754,25 @@ impl Broker {
         (topics, ticket)
     }
 
-    pub(crate) fn offset_fetch(&self, r: OffsetFetchRequest, version: i16) -> OffsetFetchResponse {
+    pub(crate) async fn offset_fetch(&self, r: OffsetFetchRequest, version: i16) -> OffsetFetchResponse {
         if version >= 8 {
-            let groups = r.groups.into_iter().map(|g| {
+            let groups = r.groups.into_iter().map(async |g| {
                 let wanted = g.topics.map(|topics| {
                     topics.into_iter().map(|t| (t.name, t.topic_id, t.partition_indexes)).collect()
                 });
-                let topics = self.committed(&g.group_id, wanted, r.require_stable, version);
+                let topics = self.committed(&g.group_id, wanted, r.require_stable, version).await;
                 OffsetFetchResponseGroup::default()
                     .with_group_id(g.group_id)
                     .with_error_code(code(&topics))
                     .with_topics(topics.unwrap_or_default())
             });
-            return OffsetFetchResponse::default().with_groups(groups.collect());
+            return OffsetFetchResponse::default().with_groups(join_all(groups).await);
         }
         // Version 1 has no null. There, an empty list just means nothing.
         let wanted: Option<Vec<_>> = r
             .topics
             .map(|topics| topics.into_iter().map(|t| (t.name, Uuid::nil(), t.partition_indexes)).collect());
-        let topics = match self.committed(&r.group_id, wanted.clone(), r.require_stable, version) {
+        let topics = match self.committed(&r.group_id, wanted.clone(), r.require_stable, version).await {
             Ok(topics) => topics,
             // Before version 2, only partitions could have errors.
             Err(e) if version < 2 => refused(wanted.unwrap_or_default(), e),
@@ -781,8 +793,9 @@ impl Broker {
     }
 
     /// Looks up the offsets of some partitions, or of all that have any. With
-    /// `stable`, refuses those that an open transaction may be about to change.
-    fn committed(
+    /// `stable`, refuses those that an open transaction may be about to change, and
+    /// makes sure that no other node knows of later ones.
+    async fn committed(
         &self,
         group: &str,
         wanted: Option<Vec<(TopicName, Uuid, Vec<i32>)>>,
@@ -791,6 +804,10 @@ impl Broker {
     ) -> Result<Vec<OffsetFetchResponseTopics>, ResponseError> {
         let by_id = version >= 10;
         let shard = self.shard(group)?;
+        if stable {
+            let ticket = block_in_place(|| shard.lock()?.store.assure(no_effect(group)))?;
+            ticket.confirmed().await?;
+        }
         let inner = shard.lock()?;
         let offsets = inner.offsets(group);
         let pending = inner.store.table().pending.get(group).filter(|_| stable);

@@ -4,7 +4,7 @@
 //! command must have the same outcome everywhere: nothing here may depend on the
 //! time, on chance, or on how a node was started.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use kafka_protocol::ResponseError;
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ const MAX_PARTITIONS: i32 = 10_000;
 const REMEMBERED: usize = 1000;
 
 /// An error code plus an explanation for the person at the other end.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ApiError(pub ResponseError, pub String);
 
 pub type ApiResult<T> = Result<T, ApiError>;
@@ -45,7 +45,8 @@ pub struct TopicMeta {
 /// The nodes of one partition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Placement {
-    /// All that shall have a copy, the preferred leader first.
+    /// All that shall have a copy, the preferred leader first. While the partition is
+    /// being moved, those that will not keep theirs come last.
     pub replicas: Vec<NodeId>,
     /// Those that have everything that was confirmed to clients. Never empty, and
     /// all of them are up unless there is only one.
@@ -57,6 +58,49 @@ pub struct Placement {
     /// Grows with every change that matters to the leader, so that it cannot change
     /// `isr` based on something outdated.
     pub version: i32,
+    /// Replicas that are new. The move ends once all of them are in sync.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adding: Vec<NodeId>,
+    /// Replicas that are dropped then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removing: Vec<NodeId>,
+}
+
+impl Placement {
+    pub fn is_moving(&self) -> bool {
+        !self.adding.is_empty() || !self.removing.is_empty()
+    }
+
+    /// Whether the preferred leader could lead, but does not.
+    pub fn is_misled(&self) -> bool {
+        // Without a leader, nobody in sync is up.
+        let first = self.replicas[0];
+        self.leader.is_some_and(|leader| leader != first) && self.isr.contains(&first)
+    }
+
+    /// Reduces the replicas to `kept`, of which at least one must be in sync.
+    fn keep(&mut self, kept: Vec<NodeId>) {
+        self.replicas = kept;
+        self.isr.retain(|node| self.replicas.contains(node));
+        if self.leader.is_some_and(|leader| !self.replicas.contains(&leader)) {
+            self.leader = self.replicas.iter().copied().find(|node| self.isr.contains(node));
+            self.epoch += 1;
+        }
+        self.version += 1;
+    }
+
+    /// Ends a move if everyone new is in sync.
+    fn finish_move(&mut self) {
+        let mut kept = self.replicas.clone();
+        kept.retain(|node| !self.removing.contains(node));
+        let ready = self.adding.iter().all(|node| self.isr.contains(node))
+            && self.isr.iter().any(|node| kept.contains(node));
+        if self.is_moving() && ready {
+            self.adding.clear();
+            self.removing.clear();
+            self.keep(kept);
+        }
+    }
 }
 
 /// What a leader wants to change.
@@ -94,6 +138,9 @@ pub struct Metadata {
     // The rest is only used in a cluster.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub brokers: BTreeMap<NodeId, Broker>,
+    /// Nodes that must not take part any more, until they are admitted again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed: BTreeSet<NodeId>,
     /// Index in the Raft log of the last command that this includes.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub applied: u64,
@@ -121,6 +168,14 @@ pub enum Command {
         node: NodeId,
         session: Uuid,
     },
+    /// Removes a node that has no partitions. The leader then takes its vote away.
+    Unregister {
+        node: NodeId,
+    },
+    /// A removed node may join again, without the data that it had.
+    Admit {
+        node: NodeId,
+    },
     /// `assignment` has the replicas of each partition, the preferred leader first. If
     /// it is empty, `replication` nodes are chosen for each.
     Create {
@@ -142,6 +197,17 @@ pub enum Command {
     Isr {
         changes: Vec<IsrChange>,
     },
+    /// Has the preferred leaders of these partitions lead. Leaves out those that are not
+    /// in sync.
+    Elect {
+        partitions: Vec<(Uuid, i32)>,
+    },
+    /// Moves a partition to other nodes, `target`, or gives up doing so.
+    Move {
+        topic: Uuid,
+        partition: i32,
+        target: Option<Vec<NodeId>>,
+    },
     /// Fails with `InvalidUpdateVersion` if the settings are not `old` any more.
     Configure {
         id: Uuid,
@@ -160,6 +226,12 @@ impl Metadata {
     pub fn apply(&mut self, command: &Command) -> ApiResult<i64> {
         match command {
             Command::Register { node, address, cluster_id, session } => {
+                if self.removed.contains(node) {
+                    return fail(
+                        ResponseError::BrokerIdNotRegistered,
+                        format!("Node {node} was removed from the cluster."),
+                    );
+                }
                 if self.cluster_id.is_empty() {
                     self.cluster_id.clone_from(cluster_id);
                 }
@@ -189,11 +261,33 @@ impl Metadata {
                     self.down(*node);
                 }
             }
+            Command::Unregister { node } => {
+                if !self.brokers.contains_key(node) {
+                    return fail(
+                        ResponseError::BrokerIdNotRegistered,
+                        format!("The cluster has no node {node}."),
+                    );
+                }
+                let used = self.placements_on(*node).count();
+                if used > 0 {
+                    return fail(
+                        ResponseError::InvalidRequest,
+                        format!("Node {node} still has {used} partition(s). Move them to other nodes first."),
+                    );
+                }
+                if self.brokers.len() == 1 {
+                    return fail(ResponseError::InvalidRequest, "The last node cannot be removed.");
+                }
+                self.brokers.remove(node);
+                self.removed.insert(*node);
+            }
+            Command::Admit { node } => {
+                self.removed.remove(node);
+            }
             Command::Isr { changes } => {
                 let up = |node: &NodeId| self.brokers.get(node).is_some_and(|b| b.up);
                 for change in changes {
-                    let topic = self.topics.values_mut().find(|t| t.id == change.topic);
-                    let Some(p) = topic.and_then(|t| t.placement.get_mut(change.partition as usize)) else {
+                    let Some(p) = placement(&mut self.topics, change.topic, change.partition) else {
                         continue;
                     };
                     let current = (p.epoch, p.version) == (change.epoch, change.version);
@@ -202,8 +296,24 @@ impl Metadata {
                     if current && sound {
                         p.isr.clone_from(&change.isr);
                         p.version += 1;
+                        p.finish_move();
                     }
                 }
+            }
+            Command::Elect { partitions } => {
+                for (topic, partition) in partitions {
+                    let p = placement(&mut self.topics, *topic, *partition);
+                    if let Some(p) = p.filter(|p| p.is_misled()) {
+                        p.leader = Some(p.replicas[0]);
+                        p.epoch += 1;
+                        p.version += 1;
+                    }
+                }
+            }
+            Command::Move { topic, partition, target } => {
+                let brokers: Vec<_> = self.brokers.keys().copied().collect();
+                let p = placement(&mut self.topics, *topic, *partition).ok_or_else(unknown)?;
+                start_move(p, target.as_deref(), &brokers)?;
             }
             Command::Create { name, id, partitions, replication, config, assignment } => {
                 check_partition_count(*partitions)?;
@@ -280,6 +390,12 @@ impl Metadata {
         true
     }
 
+    /// The partitions whose preferred leaders could lead, but do not.
+    pub fn misled(&self) -> Vec<(Uuid, i32)> {
+        let all = self.topics.values().flat_map(|t| t.placement.iter().zip(0..).map(|(p, i)| (p, t.id, i)));
+        all.filter(|(p, ..)| p.is_misled()).map(|(_, id, index)| (id, index)).collect()
+    }
+
     fn placements_on(&mut self, node: NodeId) -> impl Iterator<Item = &mut Placement> {
         self.topics.values_mut().flat_map(|t| &mut t.placement).filter(move |p| p.replicas.contains(&node))
     }
@@ -322,7 +438,15 @@ impl Metadata {
         let up = |node: &NodeId| self.brokers.get(node).is_some_and(|b| b.up);
         let placed = |replicas: Vec<NodeId>| {
             let isr: Vec<_> = replicas.iter().copied().filter(up).collect();
-            Placement { leader: isr.first().copied(), replicas, isr, epoch: 0, version: 0 }
+            Placement {
+                leader: isr.first().copied(),
+                replicas,
+                isr,
+                epoch: 0,
+                version: 0,
+                adding: Vec::new(),
+                removing: Vec::new(),
+            }
         };
         if !assignment.is_empty() {
             // New partitions must have as many replicas as the topic has already.
@@ -390,6 +514,57 @@ impl Metadata {
         }
         Ok(chosen)
     }
+}
+
+fn placement(
+    topics: &mut BTreeMap<String, TopicMeta>,
+    topic: Uuid,
+    partition: i32,
+) -> Option<&mut Placement> {
+    let topic = topics.values_mut().find(|t| t.id == topic)?;
+    topic.placement.get_mut(usize::try_from(partition).ok()?)
+}
+
+/// Has a partition move to `target`, or back to where it was. What it was moving to
+/// before does not matter any more.
+fn start_move(p: &mut Placement, target: Option<&[NodeId]>, brokers: &[NodeId]) -> ApiResult<()> {
+    let mut before = p.replicas.clone();
+    before.retain(|node| !p.adding.contains(node));
+    let Some(target) = target else {
+        if !p.is_moving() {
+            return fail(ResponseError::NoReassignmentInProgress, "The partition is not being moved.");
+        }
+        return change_replicas(p, before, Vec::new(), Vec::new());
+    };
+    let sound = |(i, node): (usize, &NodeId)| brokers.contains(node) && !target[..i].contains(node);
+    if target.is_empty() || !target.iter().enumerate().all(sound) {
+        return fail(
+            ResponseError::InvalidReplicaAssignment,
+            format!("A partition needs different brokers of {brokers:?}, not {target:?}."),
+        );
+    }
+    let adding = target.iter().copied().filter(|node| !before.contains(node)).collect();
+    let removing: Vec<_> = before.into_iter().filter(|node| !target.contains(node)).collect();
+    change_replicas(p, [target, &removing].concat(), adding, removing)?;
+    p.finish_move();
+    Ok(())
+}
+
+fn change_replicas(
+    p: &mut Placement,
+    replicas: Vec<NodeId>,
+    adding: Vec<NodeId>,
+    removing: Vec<NodeId>,
+) -> ApiResult<()> {
+    if !p.isr.iter().any(|node| replicas.contains(node)) {
+        return fail(
+            ResponseError::InvalidReplicaAssignment,
+            format!("Only {:?} have all records, and one of them has to stay.", p.isr),
+        );
+    }
+    (p.adding, p.removing) = (adding, removing);
+    p.keep(replicas);
+    Ok(())
 }
 
 fn unknown() -> ApiError {
@@ -543,6 +718,108 @@ mod tests {
     }
 
     #[test]
+    fn leadership_returns_once_the_preferred_leader_is_in_sync() {
+        let mut m = cluster(&[1, 2, 3]);
+        m.apply(&creation("a", 2, 3, &[&[1, 2, 3], &[2, 3, 1]])).unwrap();
+        let topic = m.topics["a"].id;
+        let elect = Command::Elect { partitions: vec![(topic, 0), (topic, 1), (topic, 2), (session(9), 0)] };
+        let before = m.clone();
+        m.apply(&elect).unwrap();
+        assert_eq!(m, before, "all lead that should");
+        m.apply(&Command::Down { node: 1, session: session(1) }).unwrap();
+        register(&mut m, 1, 2);
+        let before = m.clone();
+        m.apply(&elect).unwrap();
+        assert_eq!(m, before, "1 has yet to catch up");
+        let p = &m.topics["a"].placement[0];
+        let change =
+            IsrChange { topic, partition: 0, epoch: p.epoch, version: p.version, isr: vec![2, 3, 1] };
+        m.apply(&Command::Isr { changes: vec![change] }).unwrap();
+        let before = m.topics["a"].placement[0].clone();
+        assert!(before.is_misled() && before.leader == Some(2));
+        m.apply(&elect).unwrap();
+        let after = &m.topics["a"].placement[0];
+        assert_eq!(after.leader, Some(1));
+        assert_eq!((after.epoch, after.version), (before.epoch + 1, before.version + 1));
+    }
+
+    #[test]
+    fn partitions_move_without_losing_a_copy() {
+        let mut m = cluster(&[1, 2, 3, 4, 5]);
+        m.apply(&creation("a", 1, 3, &[&[1, 2, 3]])).unwrap();
+        let topic = m.topics["a"].id;
+        let to = |m: &mut Metadata, target: Option<&[NodeId]>| {
+            let target = target.map(<[_]>::to_vec);
+            m.apply(&Command::Move { topic, partition: 0, target }).map(drop).map_err(|e| e.0)
+        };
+        let at = |m: &Metadata| m.topics["a"].placement[0].clone();
+        let sync = |m: &mut Metadata, isr: &[NodeId]| {
+            let p = at(m);
+            let change =
+                IsrChange { topic, partition: 0, epoch: p.epoch, version: p.version, isr: isr.to_vec() };
+            m.apply(&Command::Isr { changes: vec![change] }).unwrap();
+        };
+        for bad in [&[][..], &[1, 1], &[1, 9]] {
+            assert_eq!(to(&mut m, Some(bad)), Err(ResponseError::InvalidReplicaAssignment));
+        }
+        assert_eq!(to(&mut m, None), Err(ResponseError::NoReassignmentInProgress));
+        assert_eq!(at(&m).version, 0);
+
+        to(&mut m, Some(&[4, 5, 2])).unwrap();
+        let p = at(&m);
+        assert_eq!((p.replicas, p.adding, p.removing), (vec![4, 5, 2, 1, 3], vec![4, 5], vec![1, 3]));
+        assert_eq!((p.leader, p.isr, p.epoch), (Some(1), vec![1, 2, 3], 0));
+        sync(&mut m, &[1, 2, 3, 4]);
+        assert!(at(&m).is_moving(), "5 is missing");
+        // The leader is among those that go, so there has to be an election.
+        sync(&mut m, &[1, 2, 3, 4, 5]);
+        let p = at(&m);
+        assert!(!p.is_moving());
+        assert_eq!((p.replicas, p.isr, p.leader, p.epoch), (vec![4, 5, 2], vec![2, 4, 5], Some(4), 1));
+
+        // Changing one's mind, first to another target and then altogether.
+        to(&mut m, Some(&[1])).unwrap();
+        to(&mut m, Some(&[4, 3])).unwrap();
+        let p = at(&m);
+        assert_eq!((p.replicas, p.adding, p.removing), (vec![4, 3, 5, 2], vec![3], vec![5, 2]));
+        to(&mut m, None).unwrap();
+        let p = at(&m);
+        assert_eq!((p.replicas.len(), p.is_moving(), p.leader, p.epoch), (3, false, Some(4), 1));
+
+        // Fewer copies, or another order, take effect at once.
+        to(&mut m, Some(&[2, 5])).unwrap();
+        let p = at(&m);
+        assert_eq!((p.replicas, p.isr, p.leader), (vec![2, 5], vec![2, 5], Some(2)));
+        to(&mut m, Some(&[5, 2])).unwrap();
+        assert!(at(&m).is_misled() && !at(&m).is_moving());
+
+        // The only node in sync must stay, whether it is up or not.
+        sync(&mut m, &[2]);
+        to(&mut m, Some(&[5])).unwrap();
+        assert!(at(&m).is_moving());
+        m.apply(&Command::Down { node: 2, session: session(1) }).unwrap();
+        assert_eq!((at(&m).leader, at(&m).isr), (None, vec![2]));
+        to(&mut m, Some(&[2, 1])).unwrap();
+        assert_eq!((at(&m).leader, at(&m).adding), (None, vec![1]));
+    }
+
+    #[test]
+    fn a_move_is_not_given_up_if_only_new_nodes_have_everything() {
+        let mut m = cluster(&[1, 2, 3]);
+        m.apply(&creation("a", 1, 1, &[&[1]])).unwrap();
+        let p = &mut m.topics.get_mut("a").unwrap().placement[0];
+        start_move(p, Some(&[2, 3]), &[1, 2, 3]).unwrap();
+        // 2 has got everything, and then 1 failed.
+        (p.isr, p.leader) = (vec![2], Some(2));
+        let before = p.clone();
+        for target in [None, Some(&[1, 3][..])] {
+            let result = start_move(p, target, &[1, 2, 3]);
+            assert_eq!(result.unwrap_err().0, ResponseError::InvalidReplicaAssignment);
+            assert_eq!(*p, before);
+        }
+    }
+
+    #[test]
     fn settings_only_change_from_what_they_were() {
         let mut m = cluster(&[1]);
         create(&mut m, "a", 1, &[]);
@@ -569,5 +846,30 @@ mod tests {
         let old = r#"{"cluster_id":"c","producer_ids_reserved":1000,"topics":{"t":{"id":"6f1c4c1e-9f0b-4f0e-8a51-0d6f4d1f5a11","partitions":2,"config":{}}}}"#;
         let m: Metadata = serde_json::from_str(old).unwrap();
         assert_eq!(serde_json::to_string(&m).unwrap(), old);
+    }
+
+    #[test]
+    fn only_nodes_without_partitions_can_go() {
+        let mut m = cluster(&[1, 2, 3]);
+        let (id, assignment) = (Uuid::from_u128(1), vec![vec![1, 2]]);
+        let (name, config) = ("t".to_owned(), Overrides::new());
+        let create = Command::Create { name, id, partitions: 1, replication: 2, config, assignment };
+        m.apply(&create).unwrap();
+        let before = m.clone();
+        let code = |result: ApiResult<i64>| result.unwrap_err().0;
+        assert_eq!(code(m.apply(&Command::Unregister { node: 2 })), ResponseError::InvalidRequest);
+        assert_eq!(code(m.apply(&Command::Unregister { node: 4 })), ResponseError::BrokerIdNotRegistered);
+        assert_eq!(m, before);
+
+        m.apply(&Command::Unregister { node: 3 }).unwrap();
+        let address = Address { host: "h".into(), port: 1 };
+        let back = Command::Register { node: 3, address, cluster_id: "c".into(), session: session(2) };
+        assert_eq!(code(m.apply(&back)), ResponseError::BrokerIdNotRegistered);
+        m.apply(&Command::Admit { node: 3 }).unwrap();
+        m.apply(&back).unwrap();
+        assert!(m.brokers[&3].up && m.removed.is_empty());
+
+        let mut m = cluster(&[1]);
+        assert_eq!(code(m.apply(&Command::Unregister { node: 1 })), ResponseError::InvalidRequest);
     }
 }

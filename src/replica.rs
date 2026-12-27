@@ -75,6 +75,7 @@ pub enum Role {
     /// Also if there is no leader at the moment.
     Follower {
         epoch: i32,
+        version: i32,
     },
 }
 
@@ -86,6 +87,9 @@ struct Follower {
     caught_up: Instant,
     /// When it last asked, and where the log ended then.
     asked: (Instant, i64),
+    /// It became a replica no later than in this version of the placement. What it said
+    /// before may be about a log that it has removed since.
+    since: i32,
 }
 
 /// The leader's view of the followers.
@@ -106,7 +110,9 @@ pub struct Leading {
 
 impl Leading {
     pub fn new(me: NodeId, placement: &Placement, end: i64, now: Instant) -> Self {
-        let new = |node: &NodeId| (*node, Follower { matched: None, caught_up: now, asked: (now, end) });
+        let new = |node: &NodeId| {
+            (*node, Follower { matched: None, caught_up: now, asked: (now, end), since: placement.version })
+        };
         Self {
             me,
             epoch: placement.epoch,
@@ -123,10 +129,22 @@ impl Leading {
         if placement.version == self.version {
             return;
         }
+        // If this node has missed changes, any follower may have gone and come back.
+        let all_new = placement.version > self.version + 1;
         self.version = placement.version;
         self.joining.clear();
+        // The partition may be moving to other nodes.
+        self.followers.retain(|node, _| placement.replicas.contains(node));
+        for node in placement.replicas.iter().filter(|node| **node != self.me) {
+            let new =
+                Follower { matched: None, caught_up: now, asked: (now, self.start), since: self.version };
+            self.followers.entry(*node).or_insert(new);
+        }
         for (node, follower) in &mut self.followers {
             if !placement.isr.contains(node) {
+                if all_new {
+                    follower.since = self.version;
+                }
                 // It may have restarted and lost what it had.
                 follower.matched = None;
             } else if !self.isr.contains(node) {
@@ -138,6 +156,16 @@ impl Leading {
 
     pub fn isr_len(&self) -> usize {
         self.isr.len()
+    }
+
+    /// Whether nobody else could be the leader by now.
+    pub fn is_alone(&self) -> bool {
+        self.isr.iter().chain(&self.joining).all(|node| *node == self.me)
+    }
+
+    /// Whether a follower that knows only this version of the placement cannot be believed.
+    pub fn is_outdated(&self, node: NodeId, version: i32) -> bool {
+        self.followers.get(&node).is_none_or(|f| version < f.since)
     }
 
     /// A follower asks for what comes at `offset`, and has the same as the leader below.
@@ -202,7 +230,15 @@ mod tests {
     const LAG: Duration = Duration::from_secs(10);
 
     fn placement(isr: &[NodeId], version: i32) -> Placement {
-        Placement { replicas: vec![1, 2, 3], isr: isr.to_vec(), leader: Some(1), epoch: 1, version }
+        Placement {
+            replicas: vec![1, 2, 3],
+            isr: isr.to_vec(),
+            leader: Some(1),
+            epoch: 1,
+            version,
+            adding: vec![],
+            removing: vec![],
+        }
     }
 
     #[test]

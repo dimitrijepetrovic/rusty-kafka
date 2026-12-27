@@ -15,6 +15,7 @@ use kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic;
 use kafka_protocol::messages::create_topics_request::CreatableTopicConfig;
 use kafka_protocol::messages::delete_topics_request::DeleteTopicState;
 use kafka_protocol::messages::describe_configs_request::DescribeConfigsResource;
+use kafka_protocol::messages::describe_log_dirs_request::DescribableLogDirTopic;
 use kafka_protocol::messages::describe_producers_request::TopicRequest;
 use kafka_protocol::messages::incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
 use kafka_protocol::messages::leave_group_request::MemberIdentity;
@@ -111,6 +112,16 @@ async fn admin_apis_in_every_version() {
         assert_eq!(r.topics[1].error_code, ResponseError::InvalidTopicException.code());
         let all = MetadataRequest::default().with_topics(if v == 0 { Some(vec![]) } else { None });
         assert_eq!(c.call(&all, v).await.topics.len(), versions(ApiKey::CreateTopics).count());
+    }
+    for v in versions(ApiKey::DescribeLogDirs) {
+        let r = c.call(&DescribeLogDirsRequest::default().with_topics(None), v).await;
+        let topics = &r.results[0].topics;
+        assert_eq!((r.results.len(), topics.len()), (1, versions(ApiKey::CreateTopics).count()));
+        assert!(r.results[0].log_dir.starts_with('/') && topics[0].partitions[0].partition_size == 0);
+        let one =
+            DescribableLogDirTopic::default().with_topic(topics[0].name.clone()).with_partitions(vec![9]);
+        let r = c.call(&DescribeLogDirsRequest::default().with_topics(Some(vec![one])), v).await;
+        assert!(r.results[0].topics.is_empty(), "there is no such partition");
     }
     for v in versions(ApiKey::DescribeConfigs) {
         let resource =

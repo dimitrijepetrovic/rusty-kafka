@@ -164,6 +164,8 @@ class Rusty(Target):
 
 
 class RustyNode(Rusty):
+    node_joins = False
+
     def __init__(self, node):
         self.name = f"rusty-cluster/{node}"
         self.port = 19290 + node
@@ -171,8 +173,8 @@ class RustyNode(Rusty):
         super().__init__()
 
     def command(self):
-        nodes = ",".join(f"{n}=127.0.0.1:{19390 + n}" for n in (1, 2, 3))
-        return super().command() + [
+        nodes = ",".join(f"{n}=127.0.0.1:{19390 + n}" for n in sorted({1, 2, 3, self.node}))
+        return super().command() + (["--join"] if self.node > 3 or self.node_joins else []) + [
             "--node-id", str(self.node), "--cluster", nodes,
             "--default-replication-factor", "3", "--min-insync-replicas", "2",
         ]

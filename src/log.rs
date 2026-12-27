@@ -1175,6 +1175,8 @@ pub struct Position {
     /// Epoch of its last batch.
     pub last_epoch: i32,
     pub high_watermark: i64,
+    /// The version of the placement by which it follows.
+    pub version: i32,
 }
 
 /// What the leader has to say to that.
@@ -1297,7 +1299,10 @@ impl Partition {
                 return Err(ResponseError::TransactionCoordinatorFenced);
             }
             let (base_offset, confirmed) = (log.end_offset(), log.high_watermark());
-            if !e.again || log.has_open_transaction(id) {
+            // If there seems to be nothing to end, another node may lead and know better.
+            // Only what is written gets confirmed by the others, so write it anyway.
+            let replaceable = matches!(&log.role, Role::Leader(leading) if !leading.is_alone());
+            if !e.again || replaceable || log.has_open_transaction(id) {
                 log.append_marker(id, e.producer.1, e.commit, now_ms)?;
             }
             let appended = Appended { base_offset, end_offset: log.end_offset(), epoch };
@@ -1392,7 +1397,7 @@ impl Partition {
                     *role = Role::Leader(Leading::new(me, placement, end, now));
                     log.orders = Orders::default();
                 }
-                role => *role = Role::Follower { epoch: placement.epoch },
+                role => *role = Role::Follower { epoch: placement.epoch, version: placement.version },
             }
             log.confirm();
         }
@@ -1401,18 +1406,19 @@ impl Partition {
 
     /// The partition is gone, or this node may not have a say in it yet.
     pub fn retire(&self) {
-        self.log().role = Role::Follower { epoch: -1 };
+        self.log().role = Role::Follower { epoch: -1, version: -1 };
         self.wake(true);
     }
 
     /// What to ask the leader of `epoch` for. `None` if this node does not follow it.
     pub fn position(&self, epoch: i32) -> Option<Position> {
         let log = self.log();
-        let follows = matches!(log.role, Role::Follower { epoch: e } if e == epoch) && !log.failed;
-        follows.then(|| Position {
+        let Role::Follower { epoch: followed, version } = log.role else { return None };
+        (followed == epoch && !log.failed).then(|| Position {
             offset: log.next_offset,
             last_epoch: log.epochs.last(),
             high_watermark: log.high_watermark,
+            version,
         })
     }
 
@@ -1434,7 +1440,7 @@ impl Partition {
             let (found, epoch_end) = log.end_of_epoch(at.last_epoch);
             let (start, end) = (log.start_offset(), log.next_offset);
             let Role::Leader(leading) = &mut log.role else { return Ok(None) };
-            if (leading.epoch, leading.version) != (epoch, version) {
+            if (leading.epoch, leading.version) != (epoch, version) || leading.is_outdated(node, at.version) {
                 return Ok(None);
             }
             if at.offset < start {
@@ -1492,7 +1498,7 @@ impl Partition {
             Some(upkeep)
         };
         let mut log = self.log();
-        let follows = matches!(log.role, Role::Follower { epoch: e } if e == epoch);
+        let follows = matches!(log.role, Role::Follower { epoch: e, .. } if e == epoch);
         if !follows || log.failed || log.next_offset != at.offset || log.epochs.last() != at.last_epoch {
             return Ok(());
         }
@@ -1638,6 +1644,11 @@ impl Partition {
     pub fn stop_and_wait(&self) {
         self.stop();
         drop(self.upkeep());
+    }
+
+    /// Bytes that the records take up.
+    pub fn size(&self) -> u64 {
+        self.log().segments.iter().map(|s| s.size).sum()
     }
 
     /// Deletes old segments as the topic's settings ask. Returns how many.
@@ -1985,7 +1996,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn led_by(leader: NodeId, epoch: i32) -> Placement {
-        Placement { replicas: vec![1, 2], isr: vec![1, 2], leader: Some(leader), epoch, version: 0 }
+        Placement {
+            replicas: vec![1, 2],
+            isr: vec![1, 2],
+            leader: Some(leader),
+            epoch,
+            version: 0,
+            adding: vec![],
+            removing: vec![],
+        }
     }
 
     /// Lets node 2 ask node 1 until there is no more news.
@@ -2087,7 +2106,7 @@ pub(crate) mod tests {
         for (key, producer) in [("a", (7, 0)), ("b", (7, 1)), ("b", (8, 0)), ("c", (8, 1))] {
             append(&p, &one(key, producer)).unwrap();
         }
-        let at = Position { offset: 4, last_epoch: 0, high_watermark: 0 };
+        let at = Position { offset: 4, last_epoch: 0, high_watermark: 0, version: 0 };
         p.serve(2, (0, 0), at, 1, true, Instant::now()).unwrap();
         append(&p, &one("d", (7, 2))).unwrap();
         assert_eq!(p.log().high_watermark(), 4);
@@ -2124,7 +2143,7 @@ pub(crate) mod tests {
         let p = Partition::new(Log::create(&tmp.path().join("t"), limits(1 << 20)).unwrap());
         p.assign(1, &Placement { version: 3, ..led_by(1, 1) }, Instant::now());
         append(&p, &batch(&["a"], 0, None)).unwrap();
-        let at = Position { offset: 1, last_epoch: 1, high_watermark: 0 };
+        let at = Position { offset: 1, last_epoch: 1, high_watermark: 0, version: 3 };
         let serve = |epoch| p.serve(2, epoch, at, 1, true, Instant::now()).unwrap().is_some();
         for other in [(1, 2), (1, 4), (0, 3), (2, 3)] {
             assert!(!serve(other), "{other:?}");
@@ -2132,6 +2151,16 @@ pub(crate) mod tests {
         }
         assert!(serve((1, 3)));
         assert_eq!(p.log().high_watermark(), 1);
+
+        // Once the partition has left node 2 and returned, what it said before is void.
+        let alone = Placement { replicas: vec![1], isr: vec![1], version: 4, ..led_by(1, 1) };
+        p.assign(1, &alone, Instant::now());
+        p.assign(1, &Placement { isr: vec![1], version: 5, ..led_by(1, 1) }, Instant::now());
+        append(&p, &batch(&["b"], 0, None)).unwrap();
+        for (version, counts) in [(3, false), (4, false), (5, true)] {
+            let at = Position { version, ..at };
+            assert_eq!(p.serve(2, (1, 5), at, 1, true, Instant::now()).unwrap().is_some(), counts);
+        }
     }
 
     #[test]
@@ -2800,11 +2829,17 @@ pub(crate) mod tests {
         let ended = p.end_transaction(0, &ending(true, true, (4, 1)), 0).unwrap();
         assert_eq!((ended.base_offset, ended.end_offset), (4, 4));
 
+        // Unless others could have taken over: then they have to confirm it.
+        p.assign(1, &Placement { isr: vec![1, 2], version: 1, ..led_by(1, 0) }, Instant::now());
+        let ended = p.end_transaction(0, &ending(true, true, (4, 2)), 0).unwrap();
+        assert_eq!((ended.base_offset, ended.end_offset), (4, 5));
+        assert!(!p.is_confirmed(&ended, 1).unwrap());
+
         // A new leader does not know what has ended.
         let before = permit();
         lead(1);
         assert_eq!(write(2, before), refused);
-        assert_eq!(write(2, permit()), Ok(4));
+        assert_eq!(write(2, permit()), Ok(5));
         let wrong = p.end_transaction(0, &ending(true, false, (9, 9)), 0);
         assert_eq!(wrong.map(|_| ()), Err(ResponseError::NotLeaderOrFollower));
         assert!(p.log().is_in_transaction((7, 0)));

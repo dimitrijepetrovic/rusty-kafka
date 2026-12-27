@@ -350,6 +350,32 @@ impl Session {
         Ok(())
     }
 
+    /// Makes sure that a refusal is right. Another node may have taken over without this
+    /// one knowing, and what it does not know either would seem wrong here. A producer
+    /// that is refused gives up, so ask those who would know: they do not take anything
+    /// from a node that is not in charge any more.
+    async fn reconsider<T>(&mut self, result: Outcome<T>) -> Outcome<T> {
+        use ResponseError::{
+            InvalidProducerEpoch, InvalidProducerIdMapping, InvalidTxnState, ProducerFenced,
+        };
+        let refused = matches!(
+            result,
+            Err(ProducerFenced | InvalidProducerEpoch | InvalidProducerIdMapping | InvalidTxnState)
+        );
+        if refused {
+            *self.last = {
+                let mut inner = self.shard.lock()?;
+                if !inner.store.is_replicated() {
+                    return result;
+                }
+                let change = vec![(self.id.clone(), self.current.clone())];
+                block_in_place(|| inner.store.append(change))?
+            };
+            self.last.confirmed().await?;
+        }
+        result
+    }
+
     /// Later ones count more, wherever and whenever they arrive.
     fn next_order(&self) -> Outcome<Order> {
         let mut inner = self.shard.lock()?;
@@ -398,7 +424,11 @@ impl Broker {
         let shard = self.transactions.shards.get(&self.catalog, id)?;
         let slot = {
             let mut inner = shard.lock()?;
-            if !create && !inner.slots.contains_key(id) && !inner.store.table().0.contains_key(id) {
+            if !create
+                && !inner.store.is_replicated()
+                && !inner.slots.contains_key(id)
+                && !inner.store.table().0.contains_key(id)
+            {
                 return Err(ResponseError::InvalidProducerIdMapping);
             }
             Arc::clone(inner.slots.entry(id.to_owned()).or_default())
@@ -412,7 +442,9 @@ impl Broker {
     /// Access to an id whose last transaction is not half ended.
     async fn settled(&self, id: &str) -> Outcome<Session> {
         let mut s = self.session(id, false).await?;
-        s.transaction()?;
+        if s.current.is_none() {
+            s.reconsider(Err(ResponseError::InvalidProducerIdMapping)).await?;
+        }
         self.settle(&mut s).await?;
         Ok(s)
     }
@@ -688,7 +720,7 @@ impl Broker {
         // A producer that wants to go on after an error says who it is.
         let repeated = expected.is_some() && expected == t.previous && t.state != State::Ongoing;
         if expected.is_some_and(|e| e != t.identity() && Some(e) != t.previous) {
-            return Err(ResponseError::ProducerFenced);
+            return s.reconsider(Err(ResponseError::ProducerFenced)).await;
         }
         if t.state == State::Ongoing {
             self.decide(&mut s, false, &Bump::Fence).await?;
@@ -723,7 +755,8 @@ impl Broker {
         let mut s = self.settled(id).await?;
         if implicitly {
             for (sender, _) in batches {
-                for_version(s.transaction()?.check(*sender), false)?;
+                let result = for_version(s.transaction()?.check(*sender), false);
+                s.reconsider(result).await?;
             }
             s.include(&batches.iter().map(|b| b.1).collect(), None).await?;
         }
@@ -733,7 +766,14 @@ impl Broker {
             let included = t.state == State::Ongoing && t.partitions.contains(key);
             if included { Ok(()) } else { Err(ResponseError::InvalidTxnState) }
         };
-        Ok(batches.iter().map(check).collect())
+        let results: Vec<_> = batches.iter().map(check).collect();
+        if let Some(refusal) = results.iter().copied().find(Result::is_err) {
+            let sure = s.reconsider(refusal).await;
+            if sure != refusal {
+                sure?;
+            }
+        }
+        Ok(results)
     }
 
     /// The same for offsets of a group.
@@ -745,13 +785,15 @@ impl Broker {
         implicitly: bool,
     ) -> Outcome<()> {
         let mut s = self.settled(id).await?;
-        s.transaction()?.check(sender)?;
+        let result = s.transaction()?.check(sender);
+        s.reconsider(result).await?;
         if implicitly {
             return s.include(&BTreeSet::new(), Some(group)).await;
         }
         let t = s.transaction()?;
         let included = t.state == State::Ongoing && t.groups.contains(group);
-        if included { Ok(()) } else { Err(ResponseError::InvalidTxnState) }
+        let result = if included { Ok(()) } else { Err(ResponseError::InvalidTxnState) };
+        s.reconsider(result).await
     }
 
     /// Asks the coordinator about batches for partitions of this node.
@@ -810,9 +852,10 @@ impl Broker {
         let mut included = None;
         let added = async {
             let mut s = self.settled(id).await?;
-            let t = s.transaction()?;
-            t.check(sender)?;
+            let result = s.transaction()?.check(sender);
+            s.reconsider(result).await?;
             if verify_only {
+                let t = s.transaction()?;
                 let ongoing = t.state == State::Ongoing;
                 included = Some(if ongoing { t.partitions.clone() } else { BTreeSet::new() });
                 return Ok(());
@@ -922,23 +965,10 @@ impl Broker {
         let newer = version >= 5;
         let ended = async {
             let mut s = self.settled(id).await?;
-            let t = s.transaction()?;
             let done = if r.committed { State::CompleteCommit } else { State::CompleteAbort };
-            if newer && t.previous == Some(sender) {
-                // The answer got lost, or this is from long ago.
-                return match t.state {
-                    State::Ongoing => Err(ResponseError::ProducerFenced),
-                    state if state == done => Ok(t.identity()),
-                    _ => Err(ResponseError::InvalidTxnState),
-                };
-            }
-            t.check(sender)?;
-            if !newer && t.state == done {
-                return Ok(t.identity());
-            }
-            // An abort may follow a request that failed before it began anything.
-            if t.state != State::Ongoing && !(newer && !r.committed) {
-                return Err(ResponseError::InvalidTxnState);
+            let result = check_end(s.transaction()?, sender, done, newer);
+            if let Some(identity) = s.reconsider(result).await? {
+                return Ok(identity);
             }
             self.decide(&mut s, r.committed, if newer { &Bump::Announced } else { &Bump::No }).await?;
             let next = s.transaction()?.next_identity();
@@ -953,6 +983,28 @@ impl Broker {
             .with_producer_id(ProducerId(producer_id))
             .with_producer_epoch(epoch)
     }
+}
+
+/// Whether a producer may end its transaction so that it is `done`. If that has happened
+/// already, returns what the producer was told, or should have been.
+fn check_end(t: &Transaction, sender: Identity, done: State, newer: bool) -> Outcome<Option<Identity>> {
+    if newer && t.previous == Some(sender) {
+        // The answer got lost, or this is from long ago.
+        return match t.state {
+            State::Ongoing => Err(ResponseError::ProducerFenced),
+            state if state == done => Ok(Some(t.identity())),
+            _ => Err(ResponseError::InvalidTxnState),
+        };
+    }
+    t.check(sender)?;
+    if !newer && t.state == done {
+        return Ok(Some(t.identity()));
+    }
+    // An abort may follow a request that failed before it began anything.
+    if t.state != State::Ongoing && !(newer && done == State::CompleteAbort) {
+        return Err(ResponseError::InvalidTxnState);
+    }
+    Ok(None)
 }
 
 // What administrators ask for.
@@ -1192,7 +1244,7 @@ mod tests {
             topic.partition(partition).unwrap().fetch(0, 1 << 20, true, true).unwrap().aborted.len()
         }
 
-        fn group_offset(&self) -> Outcome<i64> {
+        async fn group_offset(&self) -> Outcome<i64> {
             let topic = kafka_protocol::messages::offset_fetch_request::OffsetFetchRequestTopic::default()
                 .with_name(TopicName(string("t")))
                 .with_partition_indexes(vec![0]);
@@ -1200,7 +1252,7 @@ mod tests {
                 .with_group_id(GroupId(string("g")))
                 .with_topics(Some(vec![topic]))
                 .with_require_stable(true);
-            let r = self.offset_fetch(r, 7);
+            let r = self.offset_fetch(r, 7).await;
             let p = &r.topics[0].partitions[0];
             result(p.error_code).map(|()| p.committed_offset)
         }
@@ -1329,7 +1381,7 @@ mod tests {
             b.send(p, 0, 0, 12).await.unwrap();
             b.send(p, 1, 0, 12).await.unwrap();
             b.offset(p, 7).await.unwrap();
-            assert_eq!(b.group_offset(), Err(UnstableOffsetCommit));
+            assert_eq!(b.group_offset().await, Err(UnstableOffsetCommit));
             // It stops after the decision, or after the first of two markers.
             b.plant(|t| {
                 t.state = if commit { State::PrepareCommit } else { State::PrepareAbort };
@@ -1345,7 +1397,7 @@ mod tests {
                 let b = broker(dir.path()).await;
                 assert_eq!((b.ends(0), b.ends(1)), ((2, 2), (2, 2)), "one marker each");
                 assert_eq!(b.aborted(0) + b.aborted(1), if commit { 0 } else { 2 });
-                assert_eq!(b.group_offset(), Ok(if commit { 7 } else { -1 }));
+                assert_eq!(b.group_offset().await, Ok(if commit { 7 } else { -1 }));
                 assert_eq!(b.finish(p, commit, NEW).await, Ok((p.0, p.1 + 1)));
             }
         }
@@ -1360,10 +1412,10 @@ mod tests {
         b.offset(p, 7).await.unwrap();
         drop(b);
         let b = broker(dir.path()).await;
-        assert_eq!((b.ends(0), b.group_offset()), ((0, 1), Err(UnstableOffsetCommit)));
+        assert_eq!((b.ends(0), b.group_offset().await), ((0, 1), Err(UnstableOffsetCommit)));
         b.send(p, 0, 1, 12).await.unwrap();
         b.finish(p, true, NEW).await.unwrap();
-        assert_eq!((b.ends(0), b.group_offset()), ((3, 3), Ok(7)));
+        assert_eq!((b.ends(0), b.group_offset().await), ((3, 3), Ok(7)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1398,7 +1450,7 @@ mod tests {
         b.check_transactions(started + 1000).await;
         assert_eq!(b.ends(0), (0, 1), "not yet");
         b.check_transactions(started + 1001).await;
-        assert_eq!((b.ends(0), b.aborted(0), b.group_offset()), ((2, 2), 1, Ok(-1)));
+        assert_eq!((b.ends(0), b.aborted(0), b.group_offset().await), ((2, 2), 1, Ok(-1)));
         assert_eq!(b.finish(p, true, NEW).await, Err(ProducerFenced));
         assert_eq!(b.send(p, 0, 1, 12).await, Err(InvalidProducerEpoch));
         // Recovering from that is allowed only to the one who has the newest epoch.
@@ -1430,7 +1482,7 @@ mod tests {
         b.catalog.create("t", 2, 1, vec![], Overrides::default(), false).unwrap();
         assert_ne!(b.catalog.by_name("t").unwrap().id, topic.id);
         assert!(b.finish(p, true, NEW).await.is_ok());
-        assert_eq!((b.ends(0), b.group_offset()), ((0, 0), Ok(-1)));
+        assert_eq!((b.ends(0), b.group_offset().await), ((0, 0), Ok(-1)));
         assert_ne!(topic.id, Uuid::nil());
     }
 
@@ -1458,9 +1510,9 @@ mod tests {
         drop(broker(dir.path()).await);
         let b = broker(dir.path()).await;
         assert_eq!(b.transactions.all().len(), 1);
-        assert_eq!(b.group_offset(), Err(ResponseError::UnstableOffsetCommit), "still pending");
+        assert_eq!(b.group_offset().await, Err(ResponseError::UnstableOffsetCommit), "still pending");
         b.finish(p, true, NEW).await.unwrap();
-        assert_eq!(b.group_offset(), Ok(42));
+        assert_eq!(b.group_offset().await, Ok(42));
     }
 
     /// A transaction only counts as over once its markers are safe.
@@ -1489,8 +1541,17 @@ mod tests {
         lead(1, 0);
         let other = Partition::new(Log::create(&dir.path().join("other"), limits(1 << 20)).unwrap());
         other.assign(2, &led_by(1, 0), std::time::Instant::now());
-        catch_up(partition, &other, 0);
-        b.complete_decided().await;
+        // The follower has to confirm the repetition too, so it keeps copying.
+        let copy = async {
+            loop {
+                catch_up(partition, &other, 0);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            () = b.complete_decided() => {}
+            () = copy => {}
+        }
         assert_eq!(b.current().state, State::CompleteCommit);
     }
 }
