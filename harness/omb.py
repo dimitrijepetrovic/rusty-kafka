@@ -2,7 +2,7 @@
 """Run OpenMessaging Benchmark against clusters of three nodes.
 
     harness/setup-omb.sh          # once: downloads and builds it
-    harness/omb.py                # 3 rounds of each workload, about 45 minutes
+    harness/omb.py                # 3 rounds of each workload, about an hour
     harness/omb.py --rounds 1 --workload steady
 
 An independent check on bench.py: its own load generator, with producers and consumers at the same time and
@@ -79,7 +79,15 @@ def free():
     return shutil.disk_usage(RUN).free
 
 
-def measure(name, workload):
+def finished(work):
+    """The result, once it is complete."""
+    try:
+        return json.loads((work / "result").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def measure(name, workload, keep):
     if free() < 2 * KEEP_FREE:
         raise SystemExit(f"only {free() >> 30} GB of disk space free")
     cluster = TidyKafkaCluster() if name == "kafka-cluster" else CLUSTERS[name]()
@@ -99,18 +107,21 @@ def measure(name, workload):
         with open(work / "log", "w") as log:
             process = subprocess.Popen(command, cwd=OMB, stdout=log, stderr=log, env=dict(os.environ))
             deadline = time.monotonic() + 420
-            while process.poll() is None:
-                full = free() < KEEP_FREE
-                if full or time.monotonic() > deadline:
-                    process.kill()
-                    process.wait()
-                    raise RuntimeError(f"{name}, {workload}: " + ("disk full" if full else "too slow"))
-                time.sleep(0.5)
-        results = list(work.glob("result*"))
-        if process.returncode or not results:
-            raise RuntimeError(f"{name}, {workload}: exit {process.returncode}, see {work}/log")
-        r = json.loads(results[0].read_text())
-        memory, total = cluster.usage()
+            try:
+                # It never exits, as its Kafka driver leaves a thread behind.
+                while not (r := finished(work)):
+                    if process.poll() is not None:
+                        raise RuntimeError(f"exit {process.returncode}, see {work}/log")
+                    if free() < KEEP_FREE:
+                        raise RuntimeError("disk full")
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("too slow")
+                    time.sleep(0.5)
+                memory, total = cluster.usage()
+            finally:
+                process.kill()
+                process.wait()
+        shutil.copy(work / "result", keep)
     finally:
         cluster.stop()
         for node in cluster.nodes:
@@ -143,21 +154,32 @@ def main():
     if not (OMB / "benchmark-framework/target/dependency").exists():
         raise SystemExit("run harness/setup-omb.sh first")
     names = args.target or ["kafka-cluster", "rusty-cluster"]
-    runs = {}
+    runs, failed = {}, 0
+    kept = RUN / "omb-results" / time.strftime("%Y-%m-%d-%H%M")
+    kept.mkdir(parents=True)
+    print(f"raw results: {kept}", flush=True)
     for i in range(args.rounds):
         for workload in args.workload or WORKLOADS:
             for name in names if i % 2 == 0 else names[::-1]:
                 busy = wait_until_quiet(args.max_busy, args.wait)
-                result = measure(name, workload)
+                try:
+                    result = measure(name, workload, kept / f"{workload}-{name}-{i + 1}.json".replace(" ", "-"))
+                except RuntimeError as e:
+                    failed += 1
+                    print(f"round {i + 1}, {workload}, {name}: FAILED, {e}", flush=True)
+                    continue
                 runs.setdefault(workload, {}).setdefault(name, []).append(result)
                 brief = ", ".join(f"{k} {v:.4g}" for k, v in result.items())
                 print(f"round {i + 1}, {workload}, {name} (other programs: {busy:.0%} CPU): {brief}", flush=True)
     for workload, results in runs.items():
+        names = list(results)
         print(f"\n{workload:24}" + "".join(f"{n:>28}" for n in names))
         for metric in results[names[0]][0]:
             values = [[r[metric] for r in results[n]] for n in names]
             cells = [f"{statistics.median(v):.4g} ({min(v):.4g}-{max(v):.4g})" for v in values]
             print(f"{metric:24}" + "".join(f"{c:>28}" for c in cells))
+    if failed:
+        raise SystemExit(f"{failed} measurements failed")
 
 
 if __name__ == "__main__":

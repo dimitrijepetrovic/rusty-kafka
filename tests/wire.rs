@@ -88,6 +88,9 @@ async fn admin_apis_in_every_version() {
         assert_eq!((r.error_code, r.api_keys.len()), (0, APIS.len()));
         if v >= 3 {
             assert_eq!(r.finalized_features[0].max_version_level, 2);
+            // Java clients before 3.9 or so break off if they see one that starts at 0.
+            let starts: Vec<_> = r.supported_features.iter().map(|f| f.min_version).collect();
+            assert_eq!(starts, if v >= 4 { vec![0] } else { vec![] });
         }
     }
     for v in versions(ApiKey::CreateTopics) {

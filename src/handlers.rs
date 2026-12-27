@@ -120,20 +120,22 @@ pub(crate) fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-pub fn api_versions(error_code: i16) -> ApiVersionsResponse {
+pub fn api_versions(error_code: i16, version: i16) -> ApiVersionsResponse {
     let apis = APIS.iter().map(|&(key, min, max)| {
         ApiVersion::default().with_api_key(key as i16).with_min_version(min).with_max_version(max)
     });
-    let (name, version) = TRANSACTION_FEATURE;
-    let supported = SupportedFeatureKey::default().with_name(name.clone()).with_max_version(version);
+    let (name, level) = TRANSACTION_FEATURE;
+    let supported = SupportedFeatureKey::default().with_name(name.clone()).with_max_version(level);
+    // Clients that use earlier versions fail if a feature can be off, which is level 0.
+    let supported = if version >= 4 { vec![supported] } else { Vec::new() };
     let finalized = FinalizedFeatureKey::default()
         .with_name(name)
-        .with_max_version_level(version)
-        .with_min_version_level(version);
+        .with_max_version_level(level)
+        .with_min_version_level(level);
     ApiVersionsResponse::default()
         .with_error_code(error_code)
         .with_api_keys(apis.collect())
-        .with_supported_features(vec![supported])
+        .with_supported_features(supported)
         .with_finalized_features(vec![finalized])
         .with_finalized_features_epoch(0)
 }
@@ -147,7 +149,7 @@ impl Broker {
         client: &Client,
     ) -> anyhow::Result<Option<ResponseKind>> {
         Ok(Some(match request {
-            RequestKind::ApiVersions(_) => ResponseKind::ApiVersions(api_versions(0)),
+            RequestKind::ApiVersions(_) => ResponseKind::ApiVersions(api_versions(0, version)),
             RequestKind::Produce(r) => {
                 let acks = r.acks;
                 let deadline = Instant::now() + Duration::from_millis(r.timeout_ms.max(0) as u64);

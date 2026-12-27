@@ -13,6 +13,8 @@ only if the assertions hold; with several targets, the observations must also ma
 import argparse
 import json
 import re
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -330,6 +332,43 @@ class Consumer:
         if self.proc.poll() is None:
             self.kill()
         self.out.close()
+
+
+def features(address, version):
+    """What a broker announces besides its APIs: the supported and the finalized features."""
+    host, port = address.split(",")[0].split(":")
+    body = struct.pack(">hhih", 18, version, 1, -1) + b"\0" + b"\2x\2y\0"
+    with socket.create_connection((host, int(port)), 10) as s:
+        s.sendall(struct.pack(">i", len(body)) + body)
+        f = s.makefile("rb"); r = f.read(struct.unpack(">i", f.read(4))[0])
+    at = 6
+    def varint():
+        nonlocal at
+        value = shift = 0
+        while True:
+            b = r[at]; at += 1; value |= (b & 127) << shift; shift += 7
+            if b < 128: return value
+    n = varint() - 1; at += 7 * n + 4
+    out = {}
+    for _ in range(varint()):
+        tag, size = varint(), varint(); end = at + size
+        if tag in (0, 2):
+            items = []
+            for _ in range(varint() - 1):
+                l = varint() - 1; name = r[at:at+l].decode(); at += l
+                items.append((name, *struct.unpack(">hh", r[at:at+4]))); at += 5
+            out[tag] = items
+        at = end
+    return out.get(0, []), out.get(2, [])
+
+
+@case
+def features_do_not_break_old_clients(t):
+    """Java clients that ask with version 3 fail if a supported feature starts at level 0."""
+    old, new = features(t.bootstrap, 3), features(t.bootstrap, 4)
+    assert all(low > 0 for _, low, _ in old[0]), old
+    # Kafka has some that do not matter here.
+    return [[f for f in kind if f[0] == "transaction.version"] for kind in (*old, *new)]
 
 
 @case

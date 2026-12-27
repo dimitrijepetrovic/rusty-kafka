@@ -99,7 +99,7 @@ async fn process(mut request: Bytes, broker: &Broker, client: &mut Client) -> an
         // A newer client asks with its own version first. The answer goes out in
         // version 0, which every client understands, and it then steps down.
         ensure!(api == ApiKey::ApiVersions, "unsupported {api:?} version {version}");
-        let response = api_versions(ResponseError::UnsupportedVersion.code());
+        let response = api_versions(ResponseError::UnsupportedVersion.code(), 0);
         return Frame::new(correlation_id, &ResponseKind::ApiVersions(response), 0).map(Some);
     }
     let header = decode_request_header_from_buffer(&mut request).context("bad request header")?;
