@@ -102,37 +102,44 @@ class Kafka(Target):
     name = "kafka"
     port = 19092
 
-    def prepare(self):
-        (self.dir / "server.properties").write_text(
-            f"""process.roles=broker,controller
-node.id=1
-controller.quorum.bootstrap.servers=127.0.0.1:19093
-listeners=PLAINTEXT://127.0.0.1:{self.port},CONTROLLER://127.0.0.1:19093
-advertised.listeners=PLAINTEXT://127.0.0.1:{self.port},CONTROLLER://127.0.0.1:19093
-controller.listener.names=CONTROLLER
-listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
-log.dirs={self.dir}/data
+    controller_port = 19093
+    node = 1
+    # A single node replicates nothing.
+    settings = """controller.quorum.bootstrap.servers=127.0.0.1:19093
 offsets.topic.replication.factor=1
 transaction.state.log.replication.factor=1
 transaction.state.log.min.isr=1
 share.coordinator.state.topic.replication.factor=1
 share.coordinator.state.topic.min.isr=1
+"""
+    # Says who takes part in Raft at first.
+    format_options = ("--standalone",)
+
+    def cluster_id(self):
+        return self.storage("random-uuid").split()[-1]
+
+    def storage(self, *args):
+        command = [str(KAFKA / "bin/kafka-storage.sh"), *args]
+        return subprocess.run(command, env=self.env(), check=True, capture_output=True, text=True).stdout
+
+    def prepare(self):
+        listeners = f"PLAINTEXT://127.0.0.1:{self.port},CONTROLLER://127.0.0.1:{self.controller_port}"
+        (self.dir / "server.properties").write_text(
+            f"""process.roles=broker,controller
+node.id={self.node}
+listeners={listeners}
+advertised.listeners={listeners}
+controller.listener.names=CONTROLLER
+listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+log.dirs={self.dir}/data
 group.initial.rebalance.delay.ms=0
 log.initial.task.delay.ms=500
 log.retention.check.interval.ms=500
 log.cleaner.backoff.ms=500
-"""
+{self.settings}"""
         )
-        storage = str(KAFKA / "bin/kafka-storage.sh")
-        env = self.env()
-        uuid = subprocess.run(
-            [storage, "random-uuid"], env=env, check=True, capture_output=True, text=True
-        ).stdout.split()[-1]
-        subprocess.run(
-            [storage, "format", "--standalone", "-t", uuid,
-             "-c", str(self.dir / "server.properties")],
-            env=env, check=True, capture_output=True,
-        )
+        self.storage("format", *self.format_options, "-t", self.cluster_id(),
+                     "-c", str(self.dir / "server.properties"))
 
     def command(self):
         return [str(KAFKA / "bin/kafka-server-start.sh"), str(self.dir / "server.properties")]
@@ -171,26 +178,69 @@ class RustyNode(Rusty):
         ]
 
 
-class RustyCluster:
+class KafkaNode(Kafka):
+    ports = 19500
+    controller_ports = 19600
+    cluster = "kafka-cluster"
+    more_settings = ""
+    format_options = ()
+
+    def __init__(self, node):
+        self.name = f"{self.cluster}/{node}"
+        self.port = self.ports + node
+        self.controller_port = self.controller_ports + node
+        self.node = node
+        super().__init__()
+
+    def cluster_id(self):
+        return "MDEyMzQ1Njc4OWFiY2RlZg"
+
+    @property
+    def settings(self):
+        voters = ",".join(f"{n}@127.0.0.1:{self.controller_ports + n}" for n in (1, 2, 3))
+        return (f"controller.quorum.voters={voters}\ndefault.replication.factor=3\nmin.insync.replicas=2\n"
+                + self.more_settings)
+
+
+class ImpatientKafkaNode(KafkaNode):
+    ports = 19700
+    controller_ports = 19800
+    cluster = "kafka-cluster-3s"
+    more_settings = "broker.session.timeout.ms=3000\nbroker.heartbeat.interval.ms=500\n"
+
+
+class Cluster:
     """Three nodes, each with a copy of everything. `kill` kills all of them."""
 
-    name = "rusty-cluster"
+    name = ""
+    node = None
 
     def __init__(self):
-        self.nodes = [RustyNode(n) for n in (1, 2, 3)]
+        self.dir = RUN / self.name
+        self.nodes = [self.node(n) for n in (1, 2, 3)]
         self.bootstrap = ",".join(n.bootstrap for n in self.nodes)
 
     def start(self, fresh=True):
-        # A node only serves clients once it has found a majority of the others.
+        # A node may only serve clients once it has found a majority of the others.
         try:
             for node in self.nodes:
                 node.launch(fresh)
-            return max([node.wait() for node in self.nodes])
+            took = max([node.wait() for node in self.nodes])
+            # New topics need all of them.
+            deadline = time.monotonic() + 60
+            while java("kafka-broker-api-versions", "--bootstrap-server", self.bootstrap).stdout.count("(id: ") < 3:
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"{self.name}: not all nodes have joined within 60s")
+            return took
         except BaseException:
             self.kill()
             raise
 
     def stop(self):
+        # At the same time, as the last ones of Kafka would wait for the others.
+        for node in self.nodes:
+            if node.proc:
+                node.proc.send_signal(signal.SIGTERM)
         for node in self.nodes:
             node.stop()
 
@@ -198,10 +248,31 @@ class RustyCluster:
         for node in self.nodes:
             node.kill()
 
+    def usage(self):
+        """Of all nodes together."""
+        return tuple(map(sum, zip(*(node.usage() for node in self.nodes))))
+
+
+class RustyCluster(Cluster):
+    name = "rusty-cluster"
+    node = RustyNode
+
+
+class KafkaCluster(Cluster):
+    name = "kafka-cluster"
+    node = KafkaNode
+
+
+class ImpatientKafkaCluster(Cluster):
+    """Gives up on silent nodes after 3 seconds, as rusty does, and not 9."""
+
+    name = "kafka-cluster-3s"
+    node = ImpatientKafkaNode
+
 
 TARGETS = {t.name: t for t in (Kafka, Rusty)}
-# Only on request, as it has no counterpart to be compared with yet.
-EXTRA_TARGETS = {RustyCluster.name: RustyCluster}
+CLUSTERS = {t.name: t for t in (KafkaCluster, ImpatientKafkaCluster, RustyCluster)}
+ALL_TARGETS = {**TARGETS, **CLUSTERS}
 
 
 def java_command(tool, args, quick_start=True):

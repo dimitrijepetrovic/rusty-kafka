@@ -3,6 +3,7 @@
 
     harness/bench.py                 # 3 rounds, about 6 minutes
     harness/bench.py --rounds 1      # quick look
+    harness/bench.py --clusters      # three nodes each, three copies of everything
     harness/bench.py --wait 60       # wait up to an hour for a quiet machine
 
 A round only starts when the rest of the machine leaves enough CPU idle.
@@ -23,7 +24,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from targets import KAFKA, KCAT_IMAGE, RUN, TARGETS, java
+from targets import ALL_TARGETS, KAFKA, KCAT_IMAGE, RUN, TARGETS, java
 
 RESULT = re.compile(
     r"([\d.]+) records/sec \(([\d.]+) MB/sec\), ([\d.]+) ms avg latency, ([\d.]+) ms max latency, "
@@ -81,7 +82,7 @@ def wait_until_quiet(limit, minutes):
 
 
 def measure(name):
-    t = TARGETS[name]()
+    t = ALL_TARGETS[name]()
     m = {"startup s": t.start()}
     try:
         for topic in ("warm", "large", "small", "paced"):
@@ -100,19 +101,21 @@ def measure(name):
         m["broker CPU s"] = total - cpu
     finally:
         t.stop()
-        # About 1.8 GB per run.
-        shutil.rmtree(t.dir / "data", ignore_errors=True)
+        # About 1.8 GB per node.
+        for node in getattr(t, "nodes", [t]):
+            shutil.rmtree(node.dir / "data", ignore_errors=True)
     return m
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--target", choices=TARGETS, action="append")
+    parser.add_argument("--target", choices=ALL_TARGETS, action="append")
+    parser.add_argument("--clusters", action="store_true", help="compare clusters of three nodes")
     parser.add_argument("--max-busy", type=float, default=0.25, help="CPU share other programs may use")
     parser.add_argument("--wait", type=float, default=0, help="minutes to wait for a quiet machine")
     args = parser.parse_args()
-    names = args.target or list(TARGETS)
+    names = args.target or (["kafka-cluster", "rusty-cluster"] if args.clusters else list(TARGETS))
     if not KAFKA.exists():
         raise SystemExit("run harness/setup.sh first")
     RUN.mkdir(parents=True, exist_ok=True)

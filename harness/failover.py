@@ -4,6 +4,7 @@
     harness/failover.py                  # 5 rounds with SIGKILL
     harness/failover.py --rounds 20
     harness/failover.py --graceful       # with SIGTERM
+    harness/failover.py --target kafka-cluster
     harness/failover.py --copy           # a consumer group that copies with transactions
 
 Afterwards every record that the producer was told is safe must be there, exactly once
@@ -18,7 +19,7 @@ import sys
 import threading
 import time
 
-from targets import KAFKA, ROOT, RustyCluster
+from targets import CLUSTERS, KAFKA, ROOT
 
 TOPIC = "failover"
 PARTITIONS = 3
@@ -92,7 +93,7 @@ def copy(cluster, args):
                 for _, isr in describe(cluster.bootstrap, topic).values()))
         copier.stdin.write("\n")
         copier.stdin.flush()
-        copier.wait(180)
+        copier.wait(900)
         reader.join()
     finally:
         if copier.poll() is None:
@@ -105,13 +106,14 @@ def copy(cluster, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--target", choices=CLUSTERS, default="rusty-cluster")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--rate", type=int, default=2000, help="records per second")
     parser.add_argument("--graceful", action="store_true", help="stop nodes instead of killing them")
     parser.add_argument("--copy", action="store_true", help="copy with a consumer group and transactions")
     args = parser.parse_args()
 
-    cluster = RustyCluster()
+    cluster = CLUSTERS[args.target]()
     cluster.start()
     producer = None
     try:

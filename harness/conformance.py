@@ -19,7 +19,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
-from targets import EXTRA_TARGETS, KAFKA, ROOT, TARGETS, java, java_command, kcat
+from targets import ALL_TARGETS, KAFKA, ROOT, TARGETS, java, java_command, kcat
 
 CASES = []
 
@@ -80,7 +80,11 @@ def topic_create_list_describe(t):
     assert "PartitionCount: 3" in text
     rows = re.findall(r"Partition: (\d+)\s+Leader: (\d+)\s+Replicas: (\S+)\s+Isr: (\S+)", text)
     assert len(rows) == 3
-    return rows
+    # Clusters start with a random node, but give each one of them something to lead.
+    leaders = [leader for _, leader, _, _ in rows]
+    assert len(set(leaders)) == len(getattr(t, "nodes", [t])), rows
+    return [(p, replicas.split(",").index(leader), sorted(replicas.split(",")), sorted(isr.split(",")))
+            for p, leader, replicas, isr in rows]
 
 
 @case
@@ -766,7 +770,7 @@ def attempt(name, target, fn):
 
 def run(name, selected, workers):
     """Cases use their own topics, so they run concurrently, except those that kill the broker."""
-    target = {**TARGETS, **EXTRA_TARGETS}[name]()
+    target = ALL_TARGETS[name]()
     print(f"== {name}: started in {target.start():.2f}s", flush=True)
     try:
         shared = [c for c in selected if not c.__name__.startswith("zz_")]
@@ -783,7 +787,7 @@ def run(name, selected, workers):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--target", choices=[*TARGETS, *EXTRA_TARGETS], action="append")
+    parser.add_argument("--target", choices=ALL_TARGETS, action="append")
     parser.add_argument("-k", default="", help="only cases whose name contains this")
     parser.add_argument("--workers", type=int, default=8, help="concurrent cases per broker")
     args = parser.parse_args()

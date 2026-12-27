@@ -293,8 +293,9 @@ public class Txn {
         p.beginTransaction();
         p.sendOffsetsToTransaction(Map.of(in, new OffsetAndMetadata(1)), new ConsumerGroupMetadata(name + "new"));
         p.commitTransaction();
-        say("group without members", admin.listConsumerGroupOffsets(name + "new")
-            .partitionsToOffsetAndMetadata().get().get(in).offset());
+        // The commit is confirmed before the group's partition hears of it. A consumer waits for that, whereas
+        // the admin client leaves out what is pending.
+        say("group without members", consumer("read_committed", "group.id", name + "new").committed(Set.of(in)).get(in).offset());
         say("first group", c.committed(Set.of(in)).get(in).offset());
         both("output", out);
     }
@@ -558,11 +559,14 @@ public class Txn {
         copiers.forEach(Thread::start);
         var ended = new Thread(() -> { try { System.in.read(); } catch (java.io.IOException e) { } writing = false; });
         ended.start();
-        long deadline = Long.MAX_VALUE;
+        // The copiers may be far behind. Only what is missing once they have nothing left to do is lost.
+        long before = -1, since = 0;
         while (writer.isAlive() || copied.get() < written[0]) {
-            System.out.println("copied " + copied.get());
-            if (!writer.isAlive() && deadline == Long.MAX_VALUE) deadline = System.currentTimeMillis() + 60000;
-            if (System.currentTimeMillis() > deadline) break;
+            long now = copied.get();
+            System.out.println("copied " + now);
+            if (writer.isAlive() || now != before) since = System.currentTimeMillis();
+            if (System.currentTimeMillis() - since > 60000) break;
+            before = now;
             Thread.sleep(50);
         }
         // Whatever comes too often would come now.

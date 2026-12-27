@@ -32,7 +32,7 @@ majority.
 Partitions are replicated as in Kafka. Each has a leader, and the other nodes copy from it. Those that keep
 up are "in sync". Consumers only see what all nodes in sync have, and producers with `acks=all` only get
 their confirmation then. When the leader fails, another node in sync takes over: after 0.2 to 0.3 seconds
-if it was stopped in an orderly way, or 3 to 4.5 seconds if it was killed. A node that comes back drops
+if it was stopped in an orderly way, or 3 to 5 seconds if it was killed. A node that comes back drops
 what the others do not have, copies what it missed, and counts as in sync again. **Both flags default to 1,
 as in Kafka**: without them, new topics are on one node only, and are gone if its disk is lost.
 
@@ -65,7 +65,7 @@ What a cluster cannot do yet:
 | 2 | Consumer groups and offsets | built |
 | | Retention and compaction | built |
 | 3 | Transactions | built |
-| 4 | Replication and Raft-based metadata | built, not yet compared with a cluster of Apache Kafka |
+| 4 | Replication and Raft-based metadata | built |
 
 Connect, Streams, MirrorMaker and tiered storage are out of scope.
 
@@ -94,16 +94,54 @@ Connect, Streams, MirrorMaker and tiered storage are out of scope.
   that itself when it starts, and two-phase commit with other systems (KIP-939).
 - Fetch sessions are not offered, so consumers of very many partitions send larger requests.
 
+## Compared with Apache Kafka
+
+Measured on 2026-12-26 with Kafka 4.4.0. All nodes and clients shared one machine with 20 cores that also had
+other work to do (9 to 16% CPU before each benchmark round). So the numbers are only good for comparison, and
+say nothing about real networks or separate disks.
+
+All 43 conformance cases give the same results on both, with one node and with three.
+
+Three nodes, three copies of everything, `acks=all`, median of 3 rounds (lowest to highest):
+
+| | Kafka | rusty-kafka |
+|---|---|---|
+| Produce 1 KB records, MB/s | 159 (132–167) | 185 (181–195) |
+| Produce 100 B records, MB/s | 85 (78–96) | 97 (92–99) |
+| Latency at 20 MB/s, median | 2 ms (2–3) | 1 ms (1–1) |
+| Latency at 20 MB/s, 99th percentile | 184 ms (170–1914) | 108 ms (58–116) |
+| Consume 1 KB records, MB/s | 1103 (1096–1122) | 1200 (1135–1272) |
+| Peak memory of all nodes | 3255 MiB | 49 MiB |
+| CPU time of all nodes | 77 s | 34 s |
+
+Kafka ran with its default heap of 1 GB per node; smaller ones were not tried. Memory is what the processes
+hold themselves, without the page cache that both rely on.
+
+Longest pause for clients when a node fails, over 6 rounds each:
+
+| | Kafka | Kafka, 3 s timeout | rusty-kafka |
+|---|---|---|---|
+| Killed, producer | 10.6–12.0 s | 3.2–6.7 s | 3.1–4.7 s |
+| Killed, copying with transactions | 9.6–12.7 s | 2.9–6.5 s | 2.9–4.2 s |
+| Stopped in an orderly way, producer | 0.2–0.6 s | | 0.2–0.3 s |
+| Stopped in an orderly way, copying | 0.3–0.9 s | | 0.1–0.9 s |
+
+Most of the difference after a kill is a setting: Kafka gives up on a silent node after 9 seconds
+(`broker.session.timeout.ms`), and this broker after 3. The shorter time is more easily mistaken about a node
+that is only slow. Neither lost a confirmed record or had one twice.
+
 ## Tests
 
     cargo test                       # parts by themselves, every API version over TCP, a cluster of three
     harness/setup.sh                 # once: downloads Apache Kafka 4.4.0 and kcat into build/ and docker
     cargo build --release
     harness/conformance.py           # same cases against both brokers, results compared
-    harness/conformance.py --target rusty-cluster   # three nodes
+    harness/conformance.py --target kafka-cluster --target rusty-cluster   # three nodes each
     harness/failover.py              # kills leading nodes while a producer writes, then looks for lost records
     harness/failover.py --copy       # the same with a consumer group that copies with transactions
+    harness/failover.py --target kafka-cluster      # or kafka-cluster-3s, which gives up on nodes sooner
     harness/bench.py                 # throughput, latency, memory, CPU
+    harness/bench.py --clusters      # the same with three nodes each
 
 `tests/replication.rs` plays random histories of three nodes with crashes, power cuts and delayed messages,
 and checks that nothing confirmed changes or gets lost. `SEEDS=12000 cargo test --test replication` plays
