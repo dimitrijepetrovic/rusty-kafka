@@ -190,6 +190,42 @@ the same day, with more running on the machine, 5 of 13 runs of this broker with
 There is no result for the highest possible rate. The disk used here stops writing for seconds under that load,
 with either broker, and the benchmark does not recover from that.
 
+## Compared with Redpanda
+
+Measured on 2026-12-27 in the same way, with Redpanda 26.3.2, limited to 4 cores and 4 GB of memory per node.
+
+By default, Redpanda confirms a write only once it is flushed to the drive. Kafka and this broker do not flush
+before they confirm. For a like-for-like comparison, Redpanda ran here with `--unsafe-bypass-fsync 1`, which is
+not meant for production, as a power cut can lose confirmed records. Median of 3 rounds (lowest to highest):
+
+| | Kafka | rusty-kafka | Redpanda, no flush |
+|---|---|---|---|
+| **50,000 records/s, 16 partitions**, publish latency, median | 3.7 ms (3.7–3.7) | 1.3 ms (1.3–1.3) | 1.7 ms (1.7–1.7) |
+| 99th percentile | 10 ms (10–10) | 2.6 ms (2.6–2.6) | 4.6 ms (4.4–4.9) |
+| 99.9th percentile | 14 ms (14–16) | 213 ms (38–227) | 13 ms (9–16) |
+| **100,000 records/s, 16 partitions**, median | 3.5 ms (3.5–3.6) | 1.4 ms (1.4–1.4) | 2.0 ms (2.0–2.1) |
+| 99th percentile | 11 ms (11–11) | 3.0 ms (2.8–408) | 9.8 ms (9.7–18) |
+| 99.9th percentile | 17 ms (15–85) | 760 ms (21–846) | 40 ms (28–91) |
+| **50,000 records/s, 300 partitions**, median | 12 ms (12–13) | 1.6 ms (1.6–1.6) | 2.4 ms (2.4–2.8) |
+| 99th percentile | 20 ms (20–22) | 3.6 ms (3.5–4.9) | 15 ms (14–8123) |
+| 99.9th percentile | 34 ms (34–41) | 11 ms (8–194) | 31 ms (29–8834) |
+| Peak memory of all nodes, 100,000 records/s | 3470 MiB | 384 MiB | 9924 MiB |
+| CPU time of all nodes, 100,000 records/s | 1084 s | 592 s | 767 s |
+
+Redpanda takes the memory it is given at the start and uses it as its cache. The other two use the page cache of
+the system as well, which was not limited and is not counted. The disk stood still for 8 s in one of Redpanda's
+runs with 300 partitions, as described above.
+
+With flushing, Redpanda was far slower on this disk: at 50,000 records/s with 16 partitions, the median was
+389 ms and the 99th percentile 3.0 s by default, and 26 ms and 2.2 s with `write_caching_default`. It is a
+consumer drive that three nodes shared, and took about 9 ms for each flush. A server drive that is protected
+against power cuts should do much better, so this says little about Redpanda elsewhere.
+
+Of the 47 conformance cases for three nodes, 25 give the same results on Redpanda as on Kafka. Many cases check
+exact behaviour, so the other 22 do not mean that applications break. For example, starting a transaction takes
+up an offset, `kafka-leader-election.sh` and newer versions of some requests are not supported, and some settings
+are accepted that Kafka refuses. Not every difference was looked into.
+
 ## Tests
 
     cargo test                       # parts by themselves, every API version over TCP, a cluster of three
@@ -205,6 +241,8 @@ with either broker, and the benchmark does not recover from that.
     harness/bench.py --clusters      # the same with three nodes each
     harness/setup-omb.sh             # once: downloads and builds OpenMessaging Benchmark in build/
     harness/omb.py                   # runs it against both, with three nodes each
+    harness/setup-redpanda.sh        # once: gets Redpanda into build/; then --target redpanda-cluster works
+                                     # above, and in omb.py also redpanda-cluster-caching and -no-flush
 
 `tests/replication.rs` plays random histories of nodes with crashes, power cuts, delayed messages and
 partitions that move, and checks that nothing confirmed changes or gets lost. `src/raft/tests.rs` does the

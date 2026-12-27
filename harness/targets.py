@@ -1,5 +1,6 @@
 """Start, stop and kill the brokers under test, and run client tools against them."""
 
+import json
 import os
 import shutil
 import signal
@@ -14,6 +15,7 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
 
 ROOT = Path(__file__).resolve().parent.parent
 KAFKA = ROOT / "build" / "kafka_2.13-4.4.0"
+REDPANDA = ROOT / "build" / "redpanda-26.3.2"
 RUN = ROOT / "build" / "run"
 KCAT_IMAGE = "edenhill/kcat:1.7.1"
 
@@ -211,6 +213,74 @@ class ImpatientKafkaNode(KafkaNode):
     more_settings = "broker.session.timeout.ms=3000\nbroker.heartbeat.interval.ms=500\n"
 
 
+class RedpandaNode(Target):
+    """From the files of its container image, so that memory and CPU are measured as for the others."""
+
+    ports = 20190
+    cluster = "redpanda-cluster"
+    # By default, it flushes to the drive before it confirms a write. The others do not.
+    write_caching = "false"
+    options = ()
+
+    def __init__(self, node):
+        self.name = f"{self.cluster}/{node}"
+        self.port = self.ports + node
+        self.node = node
+        super().__init__()
+
+    def prepare(self):
+        (self.dir / "data").mkdir()
+        seeds = [dict(host=dict(address="127.0.0.1", port=self.ports + 100 + n)) for n in (1, 2, 3)]
+        config = dict(redpanda=dict(
+            data_directory=str(self.dir / "data"),
+            node_id=self.node,
+            seed_servers=seeds,
+            empty_seed_starts_cluster=False,
+            # Would not start again after more kills than this in a row.
+            crash_loop_limit=1000,
+            rpc_server=dict(address="127.0.0.1", port=self.port + 100),
+            advertised_rpc_api=dict(address="127.0.0.1", port=self.port + 100),
+            kafka_api=[dict(address="127.0.0.1", port=self.port)],
+            advertised_kafka_api=[dict(address="127.0.0.1", port=self.port)],
+            admin=[dict(address="127.0.0.1", port=self.port + 200)],
+        ))
+        properties = dict(
+            default_topic_replications=3,
+            auto_create_topics_enabled=True,
+            write_caching_default=self.write_caching,
+            group_initial_rebalance_delay=0,
+            log_compaction_interval_ms=500,
+            # Otherwise it raises the `segment.ms` of topics to 10 minutes.
+            log_segment_ms_min=1,
+            enable_metrics_reporter=False,
+        )
+        # JSON is YAML, too.
+        (self.dir / "redpanda.yaml").write_text(json.dumps(config))
+        (self.dir / ".bootstrap.yaml").write_text(json.dumps(properties))
+
+    def command(self):
+        lib = REDPANDA / "lib"
+        return [
+            str(lib / "ld.so"), "--library-path", str(lib), str(REDPANDA / "libexec/redpanda"),
+            "--redpanda-cfg", str(self.dir / "redpanda.yaml"),
+            # It would take all cores and all memory. These are for three nodes and the
+            # clients on one machine, so the threads must not spin while they wait.
+            "--smp", "4", "--memory", "4G", "--overprovisioned", *self.options,
+        ]
+
+
+class CachingRedpandaNode(RedpandaNode):
+    ports = 20590
+    cluster = "redpanda-cluster-caching"
+    write_caching = "true"
+
+
+class FlushlessRedpandaNode(RedpandaNode):
+    ports = 20990
+    cluster = "redpanda-cluster-no-flush"
+    options = ("--unsafe-bypass-fsync", "1")
+
+
 class Cluster:
     """Three nodes, each with a copy of everything. `kill` kills all of them."""
 
@@ -272,8 +342,28 @@ class ImpatientKafkaCluster(Cluster):
     node = ImpatientKafkaNode
 
 
+class RedpandaCluster(Cluster):
+    name = "redpanda-cluster"
+    node = RedpandaNode
+
+
+class CachingRedpandaCluster(Cluster):
+    """Confirms writes before they are flushed, but still flushes all the time."""
+
+    name = "redpanda-cluster-caching"
+    node = CachingRedpandaNode
+
+
+class FlushlessRedpandaCluster(Cluster):
+    """Leaves flushing to the drive. Closest to Kafka and rusty, but not meant for production."""
+
+    name = "redpanda-cluster-no-flush"
+    node = FlushlessRedpandaNode
+
+
 TARGETS = {t.name: t for t in (Kafka, Rusty)}
-CLUSTERS = {t.name: t for t in (KafkaCluster, ImpatientKafkaCluster, RustyCluster)}
+CLUSTERS = {t.name: t for t in (KafkaCluster, ImpatientKafkaCluster, RustyCluster, RedpandaCluster,
+                                  CachingRedpandaCluster, FlushlessRedpandaCluster)}
 ALL_TARGETS = {**TARGETS, **CLUSTERS}
 
 

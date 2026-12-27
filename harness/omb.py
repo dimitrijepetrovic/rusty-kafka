@@ -69,6 +69,11 @@ WORKLOADS = {
 }
 
 
+# Those of Redpanda need harness/setup-redpanda.sh.
+OMB_TARGETS = ("kafka-cluster", "rusty-cluster", "redpanda-cluster", "redpanda-cluster-caching",
+               "redpanda-cluster-no-flush")
+
+
 class TidyKafkaNode(KafkaNode):
     # Kafka keeps deleted files for a minute, which would fill the disk. Rusty never does.
     more_settings = "log.segment.delete.delay.ms=1000\n"
@@ -149,14 +154,14 @@ def measure(name, workload, keep):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rounds", type=int, default=3)
-    parser.add_argument("--target", choices=("kafka-cluster", "rusty-cluster"), action="append")
+    parser.add_argument("--target", choices=OMB_TARGETS, action="append")
     parser.add_argument("--workload", choices=WORKLOADS, action="append")
     parser.add_argument("--max-busy", type=float, default=0.25, help="CPU share other programs may use")
     parser.add_argument("--wait", type=float, default=0, help="minutes to wait for a quiet machine")
     args = parser.parse_args()
     if not (OMB / "benchmark-framework/target/dependency").exists():
         raise SystemExit("run harness/setup-omb.sh first")
-    names = args.target or ["kafka-cluster", "rusty-cluster"]
+    names = args.target or list(OMB_TARGETS[:2])
     runs, failed = {}, 0
     kept = RUN / "omb-results" / time.strftime("%Y-%m-%d-%H%M")
     kept.mkdir(parents=True)
