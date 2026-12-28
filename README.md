@@ -1,7 +1,12 @@
 # rusty-kafka
 
 A message broker in Rust that speaks the Apache Kafka protocol, so existing Kafka clients work with it
-unchanged. It is a learning project: the log and its replication are written from scratch.
+unchanged. The log and its replication are written from scratch.
+
+> **This is an experiment, focused on throughput and latency.** It explores how fast a broker for Kafka clients
+> can be in Rust, and compares it with Apache Kafka and Redpanda: see
+> [One broker at a time](#one-broker-at-a-time). It is not meant for production, or for data that you cannot
+> afford to lose.
 
 Status: a single node stores topics and serves producers, consumers and consumer groups, including
 transactions. Several nodes can form a cluster that keeps all of that going when nodes fail: see
