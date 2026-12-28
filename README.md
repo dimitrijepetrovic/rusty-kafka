@@ -125,42 +125,43 @@ Connect, Streams, MirrorMaker and tiered storage are out of scope.
 
 The fairest of the comparisons here: one broker runs at a time, so none competes with another for the drive, and
 each may use 4 GB of memory, page cache included (a hard limit without swap). OpenMessaging Benchmark, measured
-on 2026-12-28 with little else running: 100,000 records/s of 1 KB on 16 partitions, `acks=all`, segments of
-64 MB, a minute for each run. Redpanda was measured the day before. Publish latency, median of 3 rounds
-(lowest to highest):
+on 2026-12-28 with little else running: 100,000 records/s of 1 KB on 16 partitions, `acks=all`. Publish latency,
+median of 3 rounds (lowest to highest).
+
+Segments of 1 GB, Kafka's default, and three minutes for each run:
 
 | | Median | 99th percentile | 99.9th percentile | Peak memory | CPU time |
 |---|---|---|---|---|---|
-| Kafka 4.4.0 | 1.05 ms (1.05–1.05) | 2.1 ms (2.1–2.1) | 4.3 ms (4.0–4.4) | 1149 MiB | 334 s |
-| rusty-kafka | 0.87 ms (0.87–0.87) | 1.6 ms (1.6–1.7) | 1.8 ms (1.8–1.9) | 23 MiB | 147 s |
-| rusty-kafka, `--direct-io true` | 1.02 ms (1.01–1.02) | 3.0 ms (3.0–4.3) | 8.0 ms (6.1–20) | 136 MiB | 164 s |
-| Redpanda 26.3.2, no flush | 1.42 ms (1.42–1.43) | 3.7 ms (3.3–4.0) | 15 ms (11–17) | 3035 MiB | 323 s |
-| Redpanda 26.3.2, default | 156 ms (137–169) | 2685 ms (2510–2764) | 3024 ms (2996–3329) | 3052 MiB | 128 s |
+| Kafka 4.4.0 | 0.74 ms (0.74–0.74) | 1.4 ms (1.4–1.4) | 1.5 ms (1.5–1.5) | 1133 MiB | 261 s |
+| rusty-kafka | 0.67 ms (0.67–0.67) | 1.3 ms (1.3–1.3) | 1.3 ms (1.3–1.3) | 30 MiB | 132 s |
+| rusty-kafka, `--direct-io true` | 0.75 ms (0.75–0.75) | 1.4 ms (1.4–1.4) | 3.1 ms (3.0–3.4) | 139 MiB | 146 s |
+| Redpanda 26.3.2, no flush | 0.94 ms (0.94–0.95) | 2.0 ms (2.0–2.0) | 7.1 ms (5.2–9.1) | 3034 MiB | 293 s |
+| Redpanda 26.3.2, default | 115 ms (114–121) | 2458 ms (2298–2514) | 2861 ms (2835–2900) | 3059 MiB | 106 s |
+
+Segments of 64 MB, and a minute for each run:
+
+| | Median | 99th percentile | 99.9th percentile | Peak memory | CPU time |
+|---|---|---|---|---|---|
+| Kafka 4.4.0 | 0.74 ms (0.74–0.74) | 1.4 ms (1.4–1.4) | 1.6 ms (1.6–1.6) | 1142 MiB | 144 s |
+| rusty-kafka | 0.67 ms (0.67–0.67) | 1.3 ms (1.3–1.3) | 1.3 ms (1.3–1.3) | 24 MiB | 66 s |
+| rusty-kafka, `--direct-io true` | 0.75 ms (0.75–0.76) | 2.5 ms (2.5–2.6) | 6.0 ms (5.8–6.3) | 132 MiB | 72 s |
+| Redpanda 26.3.2, no flush | 0.94 ms (0.93–0.95) | 2.0 ms (2.0–2.1) | 5.9 ms (5.5–10.6) | 3035 MiB | 151 s |
+| Redpanda 26.3.2, default | 108 ms (105–117) | 2187 ms (1057–2485) | 2583 ms (1200–2934) | 3050 MiB | 57 s |
 
 Peak memory is what the process holds itself, without page cache. Redpanda takes nearly all of its share at the
 start. By default it also flushes before it confirms, which the others here do not: see
 [Compared with Redpanda](#compared-with-redpanda).
 
 With direct I/O, every write has to wait while the drive flushes. Finished segments are flushed, which happens
-often with segments of 64 MB. Without that flush, which recovery needs, the 99th percentile fell from 6.8 to
-2.3 ms in an earlier test.
+often with segments of 64 MB.
 
-With segments of 1 GB, Kafka's default, and three minutes for each run, the processor slowed down during the
-second round and stayed slow. So only results of the same round can be compared:
-
-| 99.9th percentile | Round 1 | Round 2, slower | Round 3, slower |
-|---|---|---|---|
-| Kafka 4.4.0 | 1.5 ms | 3.9 ms | 4.0 ms |
-| rusty-kafka | 1.3 ms | 1.8 ms | 1.8 ms |
-| rusty-kafka, `--direct-io true` | 4.2 ms | 4.8 ms | 4.9 ms |
-
-Going by its CPU time, Kafka also ran at the slower speed in all rounds with 64 MB. For Redpanda that is not
-known.
+The processor (Core i9-12900H, a laptop's) ran with the `performance` power profile, and was at its limit of
+temperature in all runs. With `balanced` everything takes longer: Kafka's 99.9th percentile was 4 ms then, and
+that of rusty-kafka 1.8 ms. So `harness/omb.py` stops when the profile changes.
 
     harness/omb.py --memory 4G --workload fast --target kafka --target rusty --target rusty-direct \
         --target redpanda --target redpanda-no-flush
-    harness/omb.py --memory 4G --workload fast --segment-mb 1024 --minutes 3 --target kafka --target rusty \
-        --target rusty-direct
+    # and again with --segment-mb 1024 --minutes 3
 
 ## Compared with Apache Kafka
 

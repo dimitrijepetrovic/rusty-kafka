@@ -17,12 +17,15 @@ import shutil
 import statistics
 import subprocess
 import time
+from pathlib import Path
 
 from bench import wait_until_quiet
 from targets import ALL_TARGETS, MORE_TARGETS, RUN, Kafka, KafkaCluster, KafkaNode, Target
 
 OMB = RUN.parent / "omb"
 KEEP_FREE = 12 * 2**30
+PROFILE = [Path("/sys/firmware/acpi/platform_profile"),
+           Path("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference")]
 
 DRIVER = """name: {name}
 driverClass: io.openmessaging.benchmark.driver.kafka.KafkaBenchmarkDriver
@@ -96,6 +99,11 @@ def free():
     return shutil.disk_usage(RUN).free
 
 
+def power_profile():
+    """What the desktop's power setting changes. It can halve the speed of the processor."""
+    return ", ".join(p.read_text().strip() for p in PROFILE if p.exists()) or "unknown"
+
+
 def finished(work):
     """The result, once it is complete."""
     try:
@@ -104,7 +112,7 @@ def finished(work):
         return None
 
 
-def measure(name, workload, keep, segment_mb=64, minutes=1):
+def measure(name, workload, keep, profile, segment_mb=64, minutes=1):
     if free() < 2 * KEEP_FREE:
         raise SystemExit(f"only {free() >> 30} GB of disk space free")
     cluster = {**ALL_TARGETS, **MORE_TARGETS, **TIDY}[name]()
@@ -133,6 +141,8 @@ def measure(name, workload, keep, segment_mb=64, minutes=1):
                 while not (r := finished(work)):
                     if process.poll() is not None:
                         raise RuntimeError(f"exit {process.returncode}, see {work}/log")
+                    if (now := power_profile()) != profile:
+                        raise SystemExit(f"power profile changed from {profile} to {now}")
                     if free() < KEEP_FREE:
                         raise RuntimeError("disk full")
                     if time.monotonic() > deadline:
@@ -182,14 +192,15 @@ def main():
     runs, failed = {}, 0
     kept = RUN / "omb-results" / time.strftime("%Y-%m-%d-%H%M")
     kept.mkdir(parents=True)
-    print(f"raw results: {kept}", flush=True)
+    profile = power_profile()
+    print(f"raw results: {kept}\npower profile: {profile}", flush=True)
     for i in range(args.rounds):
         for workload in args.workload or WORKLOADS:
             for name in names if i % 2 == 0 else names[::-1]:
                 busy = wait_until_quiet(args.max_busy, args.wait)
                 try:
                     result = measure(name, workload, kept / f"{workload}-{name}-{i + 1}.json".replace(" ", "-"),
-                                     args.segment_mb, args.minutes)
+                                     profile, args.segment_mb, args.minutes)
                 except RuntimeError as e:
                     failed += 1
                     print(f"round {i + 1}, {workload}, {name}: FAILED, {e}", flush=True)
