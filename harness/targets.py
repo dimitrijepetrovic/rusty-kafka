@@ -20,11 +20,101 @@ RUN = ROOT / "build" / "run"
 KCAT_IMAGE = "edenhill/kcat:1.7.1"
 
 
+class Service:
+    """A program in a systemd service of its own, limited to some CPUs and an amount of memory.
+
+    CPUs are given as "0-7". AllowedCPUs= would be the stricter setting, but systemd only grants it to root and
+    ignores it otherwise, without a word.
+    """
+
+    def __init__(self, name, command, cpus, memory, log, env=None, cwd=None):
+        self.unit = f"rusty-kafka-bench-{name.replace('/', '-')}-{os.getpid()}.service"
+        options = ["--user", "--wait", "--pipe", "--collect", "--quiet", "--expand-environment=no",
+                   f"--unit={self.unit}", f"--working-directory={cwd or ROOT}",
+                   "-p", f"CPUAffinity={cpus}", "-p", f"CPUQuota={100 * count(cpus)}%",
+                   "-p", f"MemoryMax={memory}", "-p", "MemorySwapMax=0", "-p", "LimitNOFILE=524288",
+                   # Java ends with 143 when it is told to stop.
+                   "-p", "SuccessExitStatus=143"]
+        # Services do not inherit the environment.
+        for key, value in (env or {}).items():
+            if key == "PATH" or os.environ.get(key) != value:
+                options.append(f"--setenv={key}={value}")
+        self.client = subprocess.Popen(["systemd-run", *options, *command], stdin=subprocess.DEVNULL,
+                                       stdout=log, stderr=log)
+        self.returncode = None
+        deadline = time.monotonic() + 10
+        while not (pid := int(self._show("MainPID") or 0)):
+            if self.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(f"{self.unit} did not start")
+            time.sleep(0.01)
+        self.pid = pid
+        # At first the process belongs to systemd, which then limits it and starts the program.
+        while not self._limited(cpus, memory):
+            if self.poll() is not None or time.monotonic() > deadline:
+                self.kill()
+                self.wait()
+                raise RuntimeError(f"{self.unit} is not limited as it should be")
+            time.sleep(0.01)
+
+    def _limited(self, cpus, memory):
+        first, last = map(int, cpus.split("-"))
+        group = Path("/sys/fs/cgroup" + self._show("ControlGroup"))
+        try:
+            return (os.sched_getaffinity(self.pid) == set(range(first, last + 1))
+                    and int((group / "memory.max").read_text()) == size(memory)
+                    and int((group / "memory.swap.max").read_text()) == 0)
+        except (ProcessLookupError, FileNotFoundError, ValueError):
+            return False
+
+    def _show(self, what):
+        return subprocess.run(["systemctl", "--user", "show", self.unit, "-p", what, "--value"],
+                              capture_output=True, text=True).stdout.strip()
+
+    def poll(self):
+        self.returncode = self.client.poll()
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.returncode = self.client.wait(timeout)
+        return self.returncode
+
+    def send_signal(self, number):
+        subprocess.run(["systemctl", "--user", "kill", f"--signal={int(number)}", self.unit],
+                       capture_output=True)
+
+    def kill(self):
+        self.send_signal(signal.SIGKILL)
+
+
+def count(cpus):
+    """How many CPUs there are in a range such as "0-7"."""
+    first, last = map(int, cpus.split("-"))
+    return last - first + 1
+
+
+def size(memory):
+    """In bytes, of one such as "16G"."""
+    assert memory.endswith("G"), "give the memory in GB, such as 16G"
+    return int(memory[:-1]) << 30
+
+
+def usage(pid):
+    """Peak RSS in MiB and CPU seconds used so far."""
+    status = Path(f"/proc/{pid}/status").read_text()
+    hwm = next(l for l in status.splitlines() if l.startswith("VmHWM"))
+    # After the last ')': the command name may itself contain spaces.
+    stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    ticks = int(stat[11]) + int(stat[12])
+    return int(hwm.split()[1]) / 1024, ticks / os.sysconf("SC_CLK_TCK")
+
+
 class Target:
     name = ""
     port = 0
     # Of each node, with its share of the page cache, such as "4G". None is without a limit.
     memory = None
+    # Those of a single broker, such as "0-7". It is then also tuned to use all of them.
+    cpus = None
 
     def __init__(self):
         self.dir = RUN / self.name
@@ -59,6 +149,9 @@ class Target:
         with open(self.dir / "broker.log", "ab") as log:
             self.began = time.monotonic()
             limit = []
+            if self.cpus:
+                self.proc = Service(self.name, self.command(), self.cpus, self.memory, log, self.env())
+                return
             if self.memory:
                 # Becomes the broker, so that the process id stays the same.
                 limit = ["systemd-run", "--user", "--scope", "--quiet",
@@ -98,13 +191,7 @@ class Target:
         self.proc = None
 
     def usage(self):
-        """Peak RSS in MiB and CPU seconds used so far."""
-        status = Path(f"/proc/{self.proc.pid}/status").read_text()
-        hwm = next(l for l in status.splitlines() if l.startswith("VmHWM"))
-        # After the last ')': the command name may itself contain spaces.
-        stat = Path(f"/proc/{self.proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
-        ticks = int(stat[11]) + int(stat[12])
-        return int(hwm.split()[1]) / 1024, ticks / os.sysconf("SC_CLK_TCK")
+        return usage(self.proc.pid)
 
 
 class Kafka(Target):
@@ -145,16 +232,25 @@ group.initial.rebalance.delay.ms=0
 log.initial.task.delay.ms=500
 log.retention.check.interval.ms=500
 log.cleaner.backoff.ms=500
-{self.settings}"""
+{self.tuning()}{self.settings}"""
         )
         self.storage("format", *self.format_options, "-t", self.cluster_id(),
                      "-c", str(self.dir / "server.properties"))
+
+    def tuning(self):
+        # It has 3 network threads by default, however many CPUs there are.
+        return f"num.network.threads={count(self.cpus)}\nnum.io.threads={count(self.cpus)}\n" if self.cpus else ""
 
     def command(self):
         return [str(KAFKA / "bin/kafka-server-start.sh"), str(self.dir / "server.properties")]
 
     def env(self):
-        return dict(os.environ, LOG_DIR=str(self.dir / "logs"))
+        env = dict(os.environ, LOG_DIR=str(self.dir / "logs"))
+        if self.cpus:
+            # A quarter of the memory instead of 1 GB. The page cache gets the rest.
+            heap = size(self.memory) >> 22
+            env["KAFKA_HEAP_OPTS"] = f"-Xms{heap}M -Xmx{heap}M"
+        return env
 
 
 class Rusty(Target):
@@ -277,18 +373,23 @@ class RedpandaNode(Target):
     def memory_options(self):
         if self.memory is None:
             return ["--memory", "4G"]
-        assert self.memory == "4G", "only worked out for 4G"
         # It keeps 1.5 GB for the system by default, but the limit is for the broker alone.
-        return ["--memory", "3800M", "--reserve-memory", "200M"]
+        return ["--memory", f"{(size(self.memory) >> 20) - 296}M", "--reserve-memory", "200M"]
+
+    def cpu_options(self):
+        if self.cpus:
+            # Nobody else uses these, so its threads may spin, as it does by default.
+            return ["--smp", str(count(self.cpus)), "--cpuset", self.cpus]
+        # These are for three nodes and the clients on one machine.
+        return ["--smp", "4", "--overprovisioned"]
 
     def command(self):
         lib = REDPANDA / "lib"
         return [
             str(lib / "ld.so"), "--library-path", str(lib), str(REDPANDA / "libexec/redpanda"),
             "--redpanda-cfg", str(self.dir / "redpanda.yaml"),
-            # It would take all cores and all memory. These are for three nodes and the
-            # clients on one machine, so the threads must not spin while they wait.
-            "--smp", "4", *self.memory_options(), "--overprovisioned", *self.options,
+            # It would take all cores and all memory.
+            *self.cpu_options(), *self.memory_options(), *self.options,
         ]
 
 

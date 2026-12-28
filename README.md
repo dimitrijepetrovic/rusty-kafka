@@ -168,6 +168,29 @@ that of rusty-kafka 1.8 ms. So `harness/omb.py` stops when the profile changes.
         --target redpanda --target redpanda-no-flush
     # and again with --segment-mb 1024 --minutes 3
 
+### Highest throughput
+
+Measured on 2026-12-28 on the same machine, with the `performance` profile. The broker had 8 CPUs (4 fast cores)
+and 16 GB of memory, page cache included, in a systemd service of its own, and the load generator the other 12
+CPUs. Kafka got 8 network threads and a heap of 4 GB, and Redpanda a thread for each CPU. Records of 1 KB, 16
+partitions, 8 producers and 8 consumers, `acks=all`, segments of 256 MB. "Highest rate" is the highest at which
+producers and consumers followed for a minute, to within about 10%:
+
+| | Highest rate | Kept up when run 3 times | 99th percentile then | Broker CPUs at 400 MB/s | at 800 MB/s |
+|---|---|---|---|---|---|
+| Kafka 4.4.0 | 1300 MB/s | 3 | 317–1579 ms | 1.7 | 2.7 |
+| rusty-kafka | 1700 MB/s | 2 | 180–1043 ms | 0.8 | 1.2 |
+| rusty-kafka, `--direct-io true` | 1500 MB/s | 3 | 276–341 ms | 0.9 | 1.5 |
+| Redpanda 26.3.2, no flush | 1400 MB/s | 2 | 292–666 ms | spins | spins |
+| Redpanda 26.3.2, default | 162 MB/s | 1 | 2234–4271 ms | spins | |
+
+**This is mostly the limit of the drive, not of the brokers.** Kafka and rusty-kafka used only about 3 of their 8
+CPUs at these rates, while the drive (a consumer NVMe, 95% full) took 1.3 to 1.7 GB/s with pauses in between.
+Results also vary too much between runs to rank the first four. At 400 MB/s all four had a 99th percentile below
+6 ms; at 800 MB/s it was 40 ms to 1.6 s, in a single run each. The CPU time per record is the clearer difference.
+
+    harness/throughput.py
+
 ## Compared with Apache Kafka
 
 The latencies in this section are of three nodes that share one drive and hold each other up there. For a single

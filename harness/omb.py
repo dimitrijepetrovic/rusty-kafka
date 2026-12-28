@@ -20,7 +20,8 @@ import time
 from pathlib import Path
 
 from bench import wait_until_quiet
-from targets import ALL_TARGETS, MORE_TARGETS, RUN, Kafka, KafkaCluster, KafkaNode, Target
+from targets import (ALL_TARGETS, MORE_TARGETS, RUN, Kafka, KafkaCluster, KafkaNode, Service, Target,
+                     usage)
 
 OMB = RUN.parent / "omb"
 KEEP_FREE = 12 * 2**30
@@ -99,6 +100,10 @@ def free():
     return shutil.disk_usage(RUN).free
 
 
+class TooSlow(RuntimeError):
+    pass
+
+
 def power_profile():
     """What the desktop's power setting changes. It can halve the speed of the processor."""
     return ", ".join(p.read_text().strip() for p in PROFILE if p.exists()) or "unknown"
@@ -112,7 +117,15 @@ def finished(work):
         return None
 
 
-def measure(name, workload, keep, profile, segment_mb=64, minutes=1):
+def written():
+    """Bytes written so far to the drive with the data."""
+    device = os.stat(RUN).st_dev
+    stat = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}/stat").read_text().split()
+    return int(stat[6]) * 512
+
+
+def measure(name, workload, keep, profile, segment_mb=64, minutes=1, client=None, **changes):
+    """`client` are the CPUs and the memory for the load generator, and `changes` are to the workload."""
     if free() < 2 * KEEP_FREE:
         raise SystemExit(f"only {free() >> 30} GB of disk space free")
     cluster = {**ALL_TARGETS, **MORE_TARGETS, **TIDY}[name]()
@@ -124,17 +137,22 @@ def measure(name, workload, keep, profile, segment_mb=64, minutes=1):
         name=name, bootstrap=cluster.bootstrap, copies=len(nodes), min_copies=min(len(nodes), 2),
         segment_bytes=segment_mb * 2**20))
     (work / "workload.yaml").write_text(WORKLOAD.format(
-        name=workload, minutes=minutes, **WORKLOADS[workload]))
+        name=workload, minutes=minutes, **{**WORKLOADS[workload], **changes}))
     classes = [str(OMB / f"{m}/target/classes") for m in ("benchmark-framework", "driver-kafka", "driver-api")]
     libraries = [str(OMB / f"{m}/target/dependency/*") for m in ("benchmark-framework", "driver-kafka")]
-    command = ["java", "-Xms4G", "-Xmx4G", "-XX:+UseG1GC", "-cp", ":".join(classes + libraries),
+    heap = "8G" if client else "4G"
+    command = ["java", f"-Xms{heap}", f"-Xmx{heap}", "-XX:+UseG1GC", "-cp", ":".join(classes + libraries),
                "io.openmessaging.benchmark.Benchmark", "-d", str(work / "driver.yaml"),
                "-o", str(work / "result"), str(work / "workload.yaml")]
     cluster.start()
     try:
         _, cpu = cluster.usage()
         with open(work / "log", "w") as log:
-            process = subprocess.Popen(command, cwd=OMB, stdout=log, stderr=log, env=dict(os.environ))
+            if client:
+                process = Service(f"client-{name}", command, *client, log, dict(os.environ), OMB)
+            else:
+                process = subprocess.Popen(command, cwd=OMB, stdout=log, stderr=log, env=dict(os.environ))
+            samples = []
             deadline = time.monotonic() + 360 + 60 * minutes
             try:
                 # It never exits, as its Kafka driver leaves a thread behind.
@@ -146,7 +164,8 @@ def measure(name, workload, keep, profile, segment_mb=64, minutes=1):
                     if free() < KEEP_FREE:
                         raise RuntimeError("disk full")
                     if time.monotonic() > deadline:
-                        raise RuntimeError("too slow")
+                        raise TooSlow("too slow")
+                    samples.append((time.monotonic(), cluster.usage()[1], usage(process.pid)[1], written()))
                     time.sleep(0.5)
                 memory, total = cluster.usage()
             finally:
@@ -158,6 +177,10 @@ def measure(name, workload, keep, profile, segment_mb=64, minutes=1):
         for node in nodes:
             shutil.rmtree(node.dir / "data", ignore_errors=True)
     mean = statistics.mean
+    # Most of the measured time, but neither the warm-up nor the end.
+    end = samples[-1][0] - 5
+    window = [s for s in samples if end - 60 * minutes + 10 <= s[0] <= end]
+    seconds, broker, load, drive = (b - a for a, b in zip(window[0], window[-1]))
     return {
         "published, 1000/s": mean(r["publishRate"]) / 1000,
         "consumed, 1000/s": mean(r["consumeRate"]) / 1000,
@@ -171,6 +194,9 @@ def measure(name, workload, keep, profile, segment_mb=64, minutes=1):
         "end to end p99.9, ms": r["aggregatedEndToEndLatency999pct"],
         "peak memory, MiB": memory,
         "CPU, s": total - cpu,
+        "CPUs of the broker": broker / seconds,
+        "CPUs of the clients": load / seconds,
+        "written to the drive, MB/s": drive / seconds / 1e6,
     }
 
 
