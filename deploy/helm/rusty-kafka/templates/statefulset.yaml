@@ -1,0 +1,136 @@
+{{- $name := include "rusty-kafka.fullname" . }}
+{{- $replicas := int .Values.replicas }}
+{{- $cluster := gt $replicas 1 }}
+{{- if or (lt $replicas 1) (eq $replicas 2) }}
+{{- fail "replicas must be 1, or 3 and more: two nodes stop when either of them does" }}
+{{- end }}
+{{- if and .Values.join (not $cluster) }}
+{{- fail "join is only for clusters" }}
+{{- end }}
+{{- with lookup "apps/v1" "StatefulSet" .Release.Namespace $name }}
+{{- $before := int .spec.replicas }}
+{{- if and (ne $before $replicas) (or (lt $replicas $before) (eq $before 1) (not $.Values.join)) }}
+{{- fail (printf "replicas cannot be changed from %d to %d, see values.yaml" $before $replicas) }}
+{{- end }}
+{{- end }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{- include "rusty-kafka.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $replicas }}
+  serviceName: {{ $name }}-nodes
+  # The first pod is node 1.
+  ordinals:
+    start: 1
+  # A node only becomes ready once a majority runs, so they have to start together.
+  podManagementPolicy: Parallel
+  minReadySeconds: {{ .Values.minReadySeconds }}
+  selector:
+    matchLabels: {{- include "rusty-kafka.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "rusty-kafka.labels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      {{- if $cluster }}
+      affinity:
+        podAntiAffinity:
+          {{- if .Values.requireSeparateHosts }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels: {{- include "rusty-kafka.selector" . | nindent 18 }}
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {{- include "rusty-kafka.selector" . | nindent 20 }}
+          {{- end }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: rusty-kafka
+          image: "{{ required "set image.repository to where the image is" .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: RUST_LOG
+              value: {{ .Values.logLevel | quote }}
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: NODE_ID
+              valueFrom: { fieldRef: { fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']" } }
+          # Added to the --data-dir of the image.
+          args:
+            - --node-id=$(NODE_ID)
+            - --listen=0.0.0.0:{{ .Values.service.port }}
+            - --advertise=$(POD_NAME).{{ include "rusty-kafka.domain" . }}:{{ .Values.service.port }}
+            {{- if $cluster }}
+            - --cluster={{ include "rusty-kafka.cluster" . }}
+            - --peer-listen=0.0.0.0:9093
+            {{- if .Values.join }}
+            - --join
+            {{- end }}
+            {{- end }}
+            - --default-replication-factor={{ .Values.defaultReplicationFactor | default (ternary 3 1 $cluster) }}
+            - --min-insync-replicas={{ .Values.minInsyncReplicas | default (ternary 2 1 $cluster) }}
+            {{- range $flag, $value := .Values.settings }}
+            {{- /* Helm would write large numbers as 1e+09. */}}
+            - {{ printf "--%s=%s" $flag (kindIs "float64" $value | ternary ($value | int64 | toString) ($value | toString)) | quote }}
+            {{- end }}
+          ports:
+            - name: kafka
+              containerPort: {{ .Values.service.port }}
+            {{- if $cluster }}
+            - name: peers
+              containerPort: 9093
+            {{- end }}
+          # It listens once it has read its data and, in a cluster, found a majority. There is
+          # no liveness probe: restarting a node that waits for the others does not help, and
+          # it ends by itself if it cannot go on.
+          readinessProbe:
+            tcpSocket: { port: kafka }
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels: {{- include "rusty-kafka.selector" . | nindent 10 }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.storage.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.size }}

@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 
 from bench import wait_until_quiet
-from omb import OMB, WORKLOADS, TooSlow, measure, power_profile
+from omb import OMB, PAYLOADS, WORKLOADS, TooSlow, measure, power_profile
 from targets import RUN, Target, count
 
 TARGETS = ("kafka", "rusty", "rusty-direct", "redpanda", "redpanda-no-flush")
@@ -50,7 +50,8 @@ def main():
     parser.add_argument("--memory", default="16G", help="for the broker")
     parser.add_argument("--client-cpus", default=f"8-{os.cpu_count() - 1}")
     parser.add_argument("--client-memory", default="14G")
-    parser.add_argument("--start", type=int, default=200, help="first rate, in 1000 records of 1 KB per second")
+    parser.add_argument("--start", type=int, default=200, help="first rate, in 1000 records per second")
+    parser.add_argument("--record-bytes", type=int, choices=PAYLOADS, default=1024)
     parser.add_argument("--highest", type=int, default=6400, help="do not try more than this")
     parser.add_argument("--precision", type=float, default=0.1, help="when to stop narrowing down")
     parser.add_argument("--repeat", type=int, default=2, help="more runs at the highest rate")
@@ -74,7 +75,7 @@ def main():
     kept.mkdir(parents=True)
     print(f"raw results: {kept}\npower profile: {profile}\nbroker: CPUs {args.cpus}, {args.memory}; "
           f"data in {Target.data_root}; "
-          f"clients: CPUs {args.client_cpus}, {args.client_memory}", flush=True)
+          f"clients: CPUs {args.client_cpus}, {args.client_memory}; records of {args.record_bytes} bytes", flush=True)
     tried = []
 
     def follows(name, rate):
@@ -83,7 +84,8 @@ def main():
 
         def once():
             return measure(name, "limit", kept / f"{len(tried):03}-{name}-{rate}.json", profile, args.segment_mb,
-                           client=(args.client_cpus, args.client_memory), rate=rate * 1000)
+                           client=(args.client_cpus, args.client_memory), rate=rate * 1000,
+                           record_bytes=args.record_bytes)
 
         try:
             try:

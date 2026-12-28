@@ -7,7 +7,7 @@
 |---|---|
 | Bootstrap | apt cache config, build tools, rustup with the toolchain pinned in `rust-toolchain.toml` |
 | Lint | `cargo fmt --check`, then `cargo clippy --locked --all-targets -- -D warnings` |
-| Test | `cargo test --locked` |
+| Test | `cargo test --locked`, then the unit tests again with direct I/O |
 
 Not run here: everything in `harness/`. It needs Docker, Java and a download of Apache Kafka, and takes
 longer. Run it by hand, see the README at the root.

@@ -1,0 +1,68 @@
+image:
+  # Required: the registry and name that you pushed the image to.
+  repository: ""
+  # The chart's appVersion by default.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# 1 for a single node, or 3 and more for a cluster. One cannot be turned into the other. A
+# cluster can only grow, and only with `join`.
+replicas: 1
+
+# Set this once a new cluster runs, and leave it so. Nodes without data then join the cluster
+# instead of starting one. That is how nodes are added, and it keeps a node that has lost its
+# volume from voting again in decisions that it no longer knows.
+join: false
+
+# Part of the names that clients connect to, such as cluster.local. Without it they end in
+# .svc, which works for clients in the same Kubernetes cluster only.
+clusterDomain: ""
+
+# More flags of rusty-kafka, without the dashes. See rusty-kafka --help. Records are kept for
+# 7 days by default whatever their size, so set a limit per partition that fits the disk:
+#   retention-bytes: 1073741824
+settings: {}
+
+# How many nodes keep a copy of each partition, and how many of them acks=all needs, for
+# topics that do not say. By default 3 and 2 in a cluster, or 1 and 1 on a single node.
+defaultReplicationFactor: null
+minInsyncReplicas: null
+
+logLevel: info
+
+storage:
+  size: 10Gi
+  # The default class if empty. A cluster keeps copies itself, so storage that does the same
+  # (such as Longhorn with several replicas) multiplies the writes.
+  storageClass: ""
+
+service:
+  # The port for clients.
+  port: 9092
+
+# There is no authentication or encryption, so this is the only protection. It needs a
+# network plugin that enforces it, such as Calico.
+networkPolicy:
+  enabled: true
+  # Who may connect as a client, as in the `from` of a NetworkPolicy. All pods of the
+  # namespace by default.
+  clientsFrom:
+    - podSelector: {}
+
+# Never two nodes of a cluster on the same machine: they would compete for its drive, and
+# fail together. `false` only prefers that, which is good enough for a test.
+requireSeparateHosts: true
+
+# How long a node must have been ready before the next one is replaced, so that it can catch
+# up. Being ready does not mean that it has.
+minReadySeconds: 30
+terminationGracePeriodSeconds: 60
+
+resources:
+  requests: { cpu: 250m, memory: 256Mi }
+  limits: { memory: 2Gi }
+
+nodeSelector: {}
+tolerations: []
+podAnnotations: {}

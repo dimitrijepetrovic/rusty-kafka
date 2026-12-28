@@ -1,0 +1,17 @@
+rusty-kafka is an experiment: do not keep data in it that you cannot afford to lose.
+
+Clients in this Kubernetes cluster connect to
+
+    {{ include "rusty-kafka.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+{{ if .Values.networkPolicy.enabled }}
+There is no authentication. networkPolicy.clientsFrom says who may connect.
+{{- else }}
+There is no authentication, and no network policy: everyone who reaches it can read and change everything.
+{{- end }}
+
+The volumes stay when the release is uninstalled.
+{{- if and (gt (int .Values.replicas) 1) (not .Values.join) }}
+
+Once all nodes are ready, run `helm upgrade` with join=true, and keep it. Until then, a node that loses its
+volume could vote again in decisions that it no longer knows.
+{{- end }}

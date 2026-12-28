@@ -456,6 +456,26 @@ impl Catalog {
         Ok(result)
     }
 
+    /// Looks for something that is to be changed. If this node does not know it, it may just
+    /// be behind: another node may have confirmed the creation already. So it first catches up
+    /// with all that was agreed before this call.
+    pub(crate) async fn find<T>(&self, look: impl Fn(&Self) -> Option<T>) -> ApiResult<Option<T>> {
+        let found = look(self);
+        let (None, Some(proposals)) = (&found, self.proposals()) else { return Ok(found) };
+        // Changes nothing, but this node has to carry out everything before it.
+        proposals.submit(Command::Elect { partitions: Vec::new() }).await?;
+        Ok(look(self))
+    }
+
+    /// As `find`, for those that may block.
+    pub(crate) fn find_blocking<T>(&self, look: impl Fn(&Self) -> Option<T>) -> ApiResult<Option<T>> {
+        // Not every user of a single node has a runtime.
+        if self.proposals().is_none() {
+            return Ok(look(self));
+        }
+        Handle::current().block_on(self.find(look))
+    }
+
     /// As `execute`, but only finds out whether it would work.
     fn rehearse(&self, command: &Command) -> ApiResult<i64> {
         self.metadata().apply(command)
@@ -652,7 +672,7 @@ impl Catalog {
         dry_run: bool,
     ) -> ApiResult<()> {
         loop {
-            let Some(topic) = self.by_name(name) else {
+            let Some(topic) = self.find_blocking(|catalog| catalog.by_name(name))? else {
                 return fail(
                     ResponseError::UnknownTopicOrPartition,
                     format!("The topic '{name}' does not exist."),

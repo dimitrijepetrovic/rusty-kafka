@@ -20,6 +20,32 @@ transactions. Several nodes can form a cluster that keeps all of that going when
 It listens on `127.0.0.1:9092`. Use `--listen` and `--advertise` for other machines, and `--help` for the
 rest.
 
+### In a container
+
+    docker build -f deploy/docker/Dockerfile -t rusty-kafka:0.1.0 .
+    docker run -v rusty-kafka:/data -p 127.0.0.1:9092:9092 rusty-kafka:0.1.0
+
+The broker runs as user 65532, without a shell in the image. For clients on other machines, replace the flags at the
+end: `rusty-kafka:0.1.0 --listen 0.0.0.0:9092 --advertise host1:9092`.
+
+### On Kubernetes
+
+    helm install my deploy/helm/rusty-kafka --set image.repository=... --set replicas=3
+    helm upgrade my deploy/helm/rusty-kafka --reuse-values --set join=true     # once all are ready
+
+This needs Kubernetes 1.31 or later. `replicas` is 1 by default, for a single node. `values.yaml` explains the rest.
+
+- **Do not leave out the second step** for a cluster. With `join`, a node that loses its volume cannot vote again in
+  decisions that it no longer knows. To replace such a node, see
+  [below](#adding-removing-and-replacing-nodes).
+- With `join`, the cluster grows by raising `replicas`. It cannot shrink, nor can a single node become a cluster.
+- Each node gets a machine of its own, as they would compete for the drive otherwise.
+- Only pods in the same namespace may connect, unless `networkPolicy.clientsFrom` says otherwise.
+- Clients are sent to the names of the pods, which are only known within Kubernetes. Nothing is set up yet for clients
+  outside of it.
+- A pod gets a new address when it restarts, and Kubernetes' DNS can give out the old one for a while (30 seconds in
+  the test). A single node is out of reach that long. In a cluster, the others take over.
+
 ## Clusters
 
     rusty-kafka --data-dir /path/to/data --node-id 1 --listen host1:9092 \

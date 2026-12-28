@@ -58,7 +58,7 @@ const DOWN_TICKS: u64 = 30;
 const ISR_CHECK_TICKS: u32 = 5;
 const LAG_TICKS: u32 = 100;
 /// Commands after which a snapshot replaces them.
-const SNAPSHOT_EVERY: u64 = if cfg!(debug_assertions) { 50 } else { 1000 };
+pub const SNAPSHOT_EVERY: u64 = if cfg!(debug_assertions) { 50 } else { 1000 };
 /// Messages that may wait for one node. Beyond that they are dropped.
 const QUEUE: usize = 1000;
 /// For the last messages of a node that was removed.

@@ -642,9 +642,11 @@ impl Broker {
         let mut wanted: Vec<_> = request.topics.into_iter().map(|t| (t.name, t.topic_id)).collect();
         wanted.extend(request.topic_names.into_iter().map(|n| (Some(n), Uuid::nil())));
         let responses = wanted.into_iter().map(|(name, id)| {
+            let look = || self.lookup(name.is_none(), name.as_deref().map_or("", |n| n.as_str()), id);
             let result = self
-                .lookup(name.is_none(), name.as_deref().map_or("", |n| n.as_str()), id)
-                .map_err(|e| ApiError(e, e.to_string()))
+                .catalog
+                .find_blocking(|_| look().ok())
+                .and_then(|found| found.map_or_else(look, Ok).map_err(|e| ApiError(e, e.to_string())))
                 .and_then(|topic| {
                     self.check_changeable(&topic.name)?;
                     self.catalog.delete(&topic)?;

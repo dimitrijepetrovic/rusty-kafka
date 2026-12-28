@@ -1,7 +1,7 @@
 //! Requests about which nodes have a partition and which one leads it.
 
 use crate::calls::join_all;
-use crate::catalog::Topic;
+use crate::catalog::{Catalog, Topic};
 use crate::handlers::{Broker, string};
 use crate::metadata::{ApiError, ApiResult, fail};
 use crate::raft::NodeId;
@@ -40,7 +40,8 @@ impl Broker {
             }
         };
         let misled = wanted.iter().flat_map(|(name, partitions)| {
-            let topic = self.catalog.by_name(name);
+            // Without an answer from the others, what this node knows has to do.
+            let topic = self.catalog.find_blocking(|catalog| catalog.by_name(name)).ok().flatten();
             partitions.iter().filter_map(move |index| {
                 let topic = topic.as_ref()?;
                 topic.placement(*index)?.is_misled().then_some((topic.id, *index))
@@ -103,7 +104,8 @@ impl Broker {
 
     async fn reassign(&self, name: &str, p: ReassignablePartition, any_number: bool) -> ApiResult<()> {
         let index = p.partition_index;
-        let topic = self.catalog.by_name(name).filter(|topic| topic.has(index)).ok_or_else(unknown)?;
+        let look = |catalog: &Catalog| catalog.by_name(name).filter(|topic| topic.has(index));
+        let topic = self.catalog.find(look).await?.ok_or_else(unknown)?;
         let target: Option<Vec<NodeId>> = p.replicas.map(|nodes| nodes.iter().map(|n| n.0).collect());
         if let (false, Some(target), Some(now)) = (any_number, &target, topic.placement(index)) {
             let before = now.replicas.len() - now.adding.len();

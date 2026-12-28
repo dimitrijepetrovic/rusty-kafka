@@ -32,7 +32,7 @@ use kafka_protocol::messages::*;
 use kafka_protocol::protocol::Request;
 use kafka_protocol::records::RecordBatchDecoder;
 use rusty_kafka::catalog::Catalog;
-use rusty_kafka::cluster::{Cluster, Config, Proposal};
+use rusty_kafka::cluster::{Cluster, Config, Proposal, SNAPSHOT_EVERY};
 use rusty_kafka::metadata::{Address, Metadata};
 use rusty_kafka::raft::store::Store;
 use rusty_kafka::raft::{Members, Raft};
@@ -430,6 +430,39 @@ async fn any_node_can_change_what_all_nodes_know() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn topics_can_be_changed_through_a_node_that_is_behind() {
+    let nodes = Nodes::start().await;
+    nodes.agree(|m| m.brokers.len() == 3).await;
+    // One of these at least is not with the leader, which is never behind.
+    for (creator, changer) in [(1, 2), (2, 3), (3, 1)] {
+        let mut creator = nodes.client(creator).await;
+        let mut changer = nodes.client(changer).await;
+        for i in 0..10 {
+            let topic = format!("t{i}");
+            assert_eq!(try_create(&mut creator, &creation(&topic, 1)).await, 0);
+            assert_eq!(set_retention(&mut changer, &topic, "1000").await, 0);
+            assert_eq!(try_create(&mut creator, &creation(&format!("{topic}-moved"), 1)).await, 0);
+            let partition = ReassignablePartition::default().with_replicas(Some(vec![BrokerId(1)]));
+            let moved = ReassignableTopic::default()
+                .with_name(name(&format!("{topic}-moved")))
+                .with_partitions(vec![partition]);
+            let request = AlterPartitionReassignmentsRequest::default().with_topics(vec![moved]);
+            let response = changer.call(&request, 0).await;
+            assert_eq!(response.responses[0].partitions[0].error_code, 0);
+            assert_eq!(try_create(&mut creator, &creation(&format!("{topic}-gone"), 1)).await, 0);
+            for wanted in [&topic, &format!("{topic}-moved"), &format!("{topic}-gone")] {
+                let gone = DeleteTopicState::default().with_name(Some(name(wanted)));
+                let request = DeleteTopicsRequest::default().with_topics(vec![gone]);
+                assert_eq!(changer.call(&request, 6).await.responses[0].error_code, 0);
+            }
+        }
+    }
+    // What does not exist at all is still refused.
+    let unknown = ResponseError::UnknownTopicOrPartition.code();
+    assert_eq!(set_retention(&mut nodes.client(1).await, "nothing", "1000").await, unknown);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_majority_carries_on_and_the_others_catch_up() {
     let mut nodes = Nodes::start().await;
     let m = nodes.agree(|m| m.brokers.len() == 3 && m.controller_id.0 > 0).await;
@@ -447,7 +480,7 @@ async fn a_majority_carries_on_and_the_others_catch_up() {
     c.call(&DeleteTopicsRequest::default().with_topics(vec![gone]), 6).await;
     assert_eq!(try_create(&mut c, &creation("after", 6)).await, 0);
     // So many that the entries are not available one by one any more.
-    for i in 0..120 {
+    for i in 0..2 * SNAPSHOT_EVERY + 20 {
         assert_eq!(set_retention(&mut c, "before", &(1_000_000 + i).to_string()).await, 0);
     }
     nodes.run(&[leader]).await;
@@ -466,7 +499,7 @@ async fn a_majority_carries_on_and_the_others_catch_up() {
         // Without snapshots, the files would only ever grow.
         let (_, saved) = Store::open::<Proposal, Metadata>(&nodes.dir(id)).unwrap();
         let snapshot = Raft::new(id, &Members::new(), saved, 1).ready().snapshot;
-        assert!(snapshot.is_some_and(|s| s.index >= 100), "node {id} has no recent snapshot");
+        assert!(snapshot.is_some_and(|s| s.index >= 2 * SNAPSHOT_EVERY), "node {id} has no recent snapshot");
     }
     nodes.run(&[1, 2, 3]).await;
     let again = nodes.agree(same).await;

@@ -1,0 +1,33 @@
+# Where clients connect first. They then learn the address of each node.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rusty-kafka.fullname" . }}
+  labels: {{- include "rusty-kafka.labels" . | nindent 4 }}
+spec:
+  selector: {{- include "rusty-kafka.selector" . | nindent 4 }}
+  ports:
+    - name: kafka
+      port: {{ .Values.service.port }}
+      targetPort: kafka
+---
+# Gives each node a name of its own.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "rusty-kafka.fullname" . }}-nodes
+  labels: {{- include "rusty-kafka.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  # Nodes only become ready once they have found each other.
+  publishNotReadyAddresses: true
+  selector: {{- include "rusty-kafka.selector" . | nindent 4 }}
+  ports:
+    - name: kafka
+      port: {{ .Values.service.port }}
+      targetPort: kafka
+    {{- if gt (int .Values.replicas) 1 }}
+    - name: peers
+      port: 9093
+      targetPort: peers
+    {{- end }}

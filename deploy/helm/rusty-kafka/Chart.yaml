@@ -1,0 +1,8 @@
+apiVersion: v2
+name: rusty-kafka
+description: An experimental message broker in Rust that speaks the Apache Kafka protocol
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+# For StatefulSets whose pods are numbered from 1.
+kubeVersion: ">=1.31.0-0"

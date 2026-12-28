@@ -50,8 +50,8 @@ consumerConfig: |
 WORKLOAD = """name: {name}
 topics: {topics}
 partitionsPerTopic: {partitions}
-messageSize: 1024
-payloadFile: payload/payload-1Kb.data
+messageSize: {record_bytes}
+payloadFile: {payload}
 subscriptionsPerTopic: 1
 consumerPerSubscription: {clients}
 producersPerTopic: {clients}
@@ -60,6 +60,9 @@ consumerBacklogSizeGB: 0
 warmupDurationMinutes: 1
 testDurationMinutes: {minutes}
 """
+
+# Records that come with the benchmark, by their size.
+PAYLOADS = {100: "payload/payload-100b.data", 1024: "payload/payload-1Kb.data"}
 
 # A rate of 0 lets the benchmark look for the highest one that consumers can follow. That
 # only works if the disk keeps up: after a pause of some seconds the benchmark goes down
@@ -137,8 +140,9 @@ def measure(name, workload, keep, profile, segment_mb=64, minutes=1, client=None
     (work / "driver.yaml").write_text(DRIVER.format(
         name=name, bootstrap=cluster.bootstrap, copies=len(nodes), min_copies=min(len(nodes), 2),
         segment_bytes=segment_mb * 2**20))
+    settings = {"record_bytes": 1024, **WORKLOADS[workload], **changes}
     (work / "workload.yaml").write_text(WORKLOAD.format(
-        name=workload, minutes=minutes, **{**WORKLOADS[workload], **changes}))
+        name=workload, minutes=minutes, payload=PAYLOADS[settings["record_bytes"]], **settings))
     classes = [str(OMB / f"{m}/target/classes") for m in ("benchmark-framework", "driver-kafka", "driver-api")]
     libraries = [str(OMB / f"{m}/target/dependency/*") for m in ("benchmark-framework", "driver-kafka")]
     heap = "8G" if client else "4G"
