@@ -239,6 +239,25 @@ Redpanda is meant for one thread per core, and has two per core here.
     harness/throughput.py --in-memory --start 1600
     harness/throughput.py --in-memory --start 800 --cpus 0-3 --client-cpus 4-19
 
+### Small records
+
+Records of 100 bytes instead of 1 KB, again in `/dev/shm`, with 4 CPUs for the broker and 16 for the load generator.
+Measured on 2026-12-28. Median of 3 runs at each broker's highest rate (lowest to highest):
+
+| | Highest rate | Kept up | 99th percentile | Broker CPUs | Peak memory |
+|---|---|---|---|---|---|
+| Kafka 4.4.0 | 3.4 million/s | 3 of 3 | 10.5 ms (8.1–1019) | 1.8 (1.3–1.9) | 2988 MiB |
+| rusty-kafka | 3.2 million/s | 3 of 3 | 2.0 ms (1.8–1068) | 0.8 (0.6–0.8) | 127 MiB |
+| Redpanda 26.3.2 | 3.4 million/s | 1 of 3 | 1083 ms (8.2–1114) | 2.4 (2.3–3.7) | 7345 MiB |
+
+**This does not show which broker is the fastest.** Offered more, all three settled at 3.1 to 3.5 million records/s,
+without using all of their CPUs. So the load generator was most likely the limit. What it does show is that
+rusty-kafka needs less than half of Kafka's CPU time for about the same number of records. Redpanda polls all the
+time, so its CPU use cannot be compared. The rates are at the edge of what the setup can do: Kafka and rusty-kafka
+also had one run each that kept up, but with a 99th percentile of about a second.
+
+    harness/throughput.py --in-memory --record-bytes 100 --start 1600 --highest 25600 --cpus 0-3 --client-cpus 4-19
+
 ## Compared with Apache Kafka
 
 The latencies in this section are of three nodes that share one drive and hold each other up there. For a single
