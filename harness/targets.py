@@ -115,9 +115,13 @@ class Target:
     memory = None
     # Those of a single broker, such as "0-7". It is then also tuned to use all of them.
     cpus = None
+    # Where the data goes. Files in memory count towards the limit of the broker, so it then gets `storage_memory`
+    # in addition, such as "12G".
+    data_root = RUN
+    storage_memory = "0G"
 
     def __init__(self):
-        self.dir = RUN / self.name
+        self.dir = self.data_root / self.name
         self.proc = None
 
     @property
@@ -150,7 +154,8 @@ class Target:
             self.began = time.monotonic()
             limit = []
             if self.cpus:
-                self.proc = Service(self.name, self.command(), self.cpus, self.memory, log, self.env())
+                memory = f"{(size(self.memory) + size(self.storage_memory)) >> 30}G"
+                self.proc = Service(self.name, self.command(), self.cpus, memory, log, self.env())
                 return
             if self.memory:
                 # Becomes the broker, so that the process id stays the same.

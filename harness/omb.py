@@ -97,7 +97,7 @@ TIDY = {"kafka-cluster": TidyKafkaCluster, "kafka": TidyKafka}
 
 
 def free():
-    return shutil.disk_usage(RUN).free
+    return shutil.disk_usage(Target.data_root).free
 
 
 class TooSlow(RuntimeError):
@@ -119,9 +119,10 @@ def finished(work):
 
 def written():
     """Bytes written so far to the drive with the data."""
-    device = os.stat(RUN).st_dev
-    stat = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}/stat").read_text().split()
-    return int(stat[6]) * 512
+    device = os.stat(Target.data_root).st_dev
+    stat = Path(f"/sys/dev/block/{os.major(device)}:{os.minor(device)}/stat")
+    # There is none for files in memory.
+    return int(stat.read_text().split()[6]) * 512 if stat.exists() else 0
 
 
 def measure(name, workload, keep, profile, segment_mb=64, minutes=1, client=None, **changes):

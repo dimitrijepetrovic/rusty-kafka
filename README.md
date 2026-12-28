@@ -186,10 +186,32 @@ producers and consumers followed for a minute, to within about 10%:
 
 **This is mostly the limit of the drive, not of the brokers.** Kafka and rusty-kafka used only about 3 of their 8
 CPUs at these rates, while the drive (a consumer NVMe, 95% full) took 1.3 to 1.7 GB/s with pauses in between.
+The [next section](#highest-throughput-without-a-drive) is without it.
 Results also vary too much between runs to rank the first four. At 400 MB/s all four had a 99th percentile below
 6 ms; at 800 MB/s it was 40 ms to 1.6 s, in a single run each. The CPU time per record is the clearer difference.
 
     harness/throughput.py
+
+### Highest throughput without a drive
+
+The same with all data in `/dev/shm`, so this is about the software alone and not what a real system would reach.
+Each broker got 12 GB for the data in addition to its 16 GB. Segments of 64 MB. Flushing does nothing there, so
+Redpanda has no disadvantage by default. All kept up in 3 of 3 runs at their highest rate:
+
+| | Highest rate, 8 CPUs | Highest rate, 4 CPUs | 99th percentile at 1600 MB/s, 8 CPUs | Broker CPUs for that | Peak memory |
+|---|---|---|---|---|---|
+| Kafka 4.4.0 | 1900 MB/s | 1700 MB/s | 15.6 ms | 5.1 | 3027 MiB |
+| rusty-kafka | 2000 MB/s | 1900 MB/s | 1.6 ms | 3.1 | 519 MiB |
+| Redpanda 26.3.2 | 1500 MB/s | 1200 MB/s | too much | | 9264 MiB |
+
+With 8 CPUs, Kafka and rusty-kafka were held up by the load generator, which used 11 of its 12 CPUs: they had 3 to
+4 to spare. So their limits are higher than this. With 4 CPUs (2 fast cores), and 16 for the load generator, Kafka
+used 3.8 of them and rusty-kafka 3.6, which is closer to their own limits. Offered more than they could take, they
+settled at about 1765 and 1930 MB/s, and Redpanda at about 1220. The 99th percentile at 1600 MB/s is of one run.
+Redpanda is meant for one thread per core, and has two per core here.
+
+    harness/throughput.py --in-memory --start 1600
+    harness/throughput.py --in-memory --start 800 --cpus 0-3 --client-cpus 4-19
 
 ## Compared with Apache Kafka
 

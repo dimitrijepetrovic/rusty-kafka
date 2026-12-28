@@ -4,6 +4,7 @@
     harness/setup-omb.sh                 # once, and harness/setup-redpanda.sh
     harness/throughput.py                # all five, about two hours
     harness/throughput.py --target kafka --target rusty
+    harness/throughput.py --in-memory    # without the limits of the drive
 
 The broker runs in a systemd service with 8 CPUs and 16 GB of memory, page cache included, and the load generator
 in another one with the remaining CPUs. The rate goes up until producers or consumers cannot follow, and is then
@@ -11,19 +12,26 @@ narrowed down. All brokers then run again at their highest rate, as a single run
 
 Besides the rate this shows what each side used. A broker with CPUs to spare was held up by something else: the
 load generator, or the drive.
+
+With --in-memory, the data is in /dev/shm. It gets 12 GB there in addition to the memory of the broker. Flushing does
+nothing then, and direct I/O makes no sense, so the variants of the brokers for these are left out.
 """
 
 import argparse
+import atexit
 import json
 import os
+import shutil
 import statistics
 import time
+from pathlib import Path
 
 from bench import wait_until_quiet
 from omb import OMB, WORKLOADS, TooSlow, measure, power_profile
 from targets import RUN, Target, count
 
 TARGETS = ("kafka", "rusty", "rusty-direct", "redpanda", "redpanda-no-flush")
+IN_MEMORY = ("kafka", "rusty", "redpanda")
 WORKLOADS["limit"] = dict(topics=1, partitions=16, clients=8, rate=None)
 SHOWN = ("publish p50, ms", "publish p99, ms", "publish p99.9, ms", "peak memory, MiB", "CPUs of the broker",
          "CPUs of the clients", "written to the drive, MB/s")
@@ -46,7 +54,8 @@ def main():
     parser.add_argument("--highest", type=int, default=6400, help="do not try more than this")
     parser.add_argument("--precision", type=float, default=0.1, help="when to stop narrowing down")
     parser.add_argument("--repeat", type=int, default=2, help="more runs at the highest rate")
-    parser.add_argument("--segment-mb", type=int, default=256)
+    parser.add_argument("--segment-mb", type=int, help="256 by default, or 64 in memory")
+    parser.add_argument("--in-memory", action="store_true", help="keep the data in /dev/shm")
     parser.add_argument("--max-busy", type=float, default=0.1, help="CPU share other programs may use")
     parser.add_argument("--wait", type=float, default=5, help="minutes to wait for a quiet machine")
     args = parser.parse_args()
@@ -55,10 +64,16 @@ def main():
     if int(args.cpus.split("-")[1]) >= int(args.client_cpus.split("-")[0]):
         raise SystemExit("the CPUs of the broker must come before those of the clients")
     Target.cpus, Target.memory = args.cpus, args.memory
+    args.segment_mb = args.segment_mb or (64 if args.in_memory else 256)
+    if args.in_memory:
+        Target.data_root, Target.storage_memory = Path("/dev/shm/rusty-kafka-bench"), "12G"
+        Target.data_root.mkdir()
+        atexit.register(shutil.rmtree, Target.data_root, ignore_errors=True)
     profile = power_profile()
     kept = RUN / "throughput-results" / time.strftime("%Y-%m-%d-%H%M")
     kept.mkdir(parents=True)
     print(f"raw results: {kept}\npower profile: {profile}\nbroker: CPUs {args.cpus}, {args.memory}; "
+          f"data in {Target.data_root}; "
           f"clients: CPUs {args.client_cpus}, {args.client_memory}", flush=True)
     tried = []
 
@@ -104,7 +119,7 @@ def main():
                 bad = rate
         return good
 
-    names = args.target or list(TARGETS)
+    names = args.target or list(IN_MEMORY if args.in_memory else TARGETS)
     best = {name: search(name) for name in names}
     for i in range(args.repeat):
         for name in names if i % 2 else names[::-1]:
