@@ -155,9 +155,7 @@ impl<T: Table> Store<T> {
                     ResponseError::CoordinatorNotAvailable
                 })?;
                 self.table.apply(change);
-                if journal.has_grown() {
-                    journal.rewrite(self.table.content());
-                }
+                journal.keep_short(self.table.content());
                 Ok(Ticket::default())
             }
             Place::Log { partition, epoch, min_isr, waiting } => {

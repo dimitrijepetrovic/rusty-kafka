@@ -125,14 +125,15 @@ Connect, Streams, MirrorMaker and tiered storage are out of scope.
 
 The fairest of the comparisons here: one broker runs at a time, so none competes with another for the drive, and
 each may use 4 GB of memory, page cache included (a hard limit without swap). OpenMessaging Benchmark, measured
-on 2026-12-27 with little else running: 100,000 records/s of 1 KB on 16 partitions, `acks=all`, segments of
-64 MB, a minute for each run. Publish latency, median of 3 rounds (lowest to highest):
+on 2026-12-28 with little else running: 100,000 records/s of 1 KB on 16 partitions, `acks=all`, segments of
+64 MB, a minute for each run. Redpanda was measured the day before. Publish latency, median of 3 rounds
+(lowest to highest):
 
 | | Median | 99th percentile | 99.9th percentile | Peak memory | CPU time |
 |---|---|---|---|---|---|
-| Kafka 4.4.0 | 1.06 ms (1.04–1.06) | 2.1 ms (2.1–2.1) | 4.1 ms (4.0–4.1) | 1144 MiB | 338 s |
-| rusty-kafka | 0.88 ms (0.87–0.88) | 1.7 ms (1.7–1.7) | 10.6 ms (6.6–13) | 47 MiB | 150 s |
-| rusty-kafka, `--direct-io true` | 1.03 ms (1.03–1.04) | 5.3 ms (4.8–10) | 24 ms (20–26) | 142 MiB | 167 s |
+| Kafka 4.4.0 | 1.05 ms (1.05–1.05) | 2.1 ms (2.1–2.1) | 4.3 ms (4.0–4.4) | 1149 MiB | 334 s |
+| rusty-kafka | 0.87 ms (0.87–0.87) | 1.6 ms (1.6–1.7) | 1.8 ms (1.8–1.9) | 23 MiB | 147 s |
+| rusty-kafka, `--direct-io true` | 1.02 ms (1.01–1.02) | 3.0 ms (3.0–4.3) | 8.0 ms (6.1–20) | 136 MiB | 164 s |
 | Redpanda 26.3.2, no flush | 1.42 ms (1.42–1.43) | 3.7 ms (3.3–4.0) | 15 ms (11–17) | 3035 MiB | 323 s |
 | Redpanda 26.3.2, default | 156 ms (137–169) | 2685 ms (2510–2764) | 3024 ms (2996–3329) | 3052 MiB | 128 s |
 
@@ -142,10 +143,24 @@ start. By default it also flushes before it confirms, which the others here do n
 
 With direct I/O, every write has to wait while the drive flushes. Finished segments are flushed, which happens
 often with segments of 64 MB. Without that flush, which recovery needs, the 99th percentile fell from 6.8 to
-2.3 ms in a test. Most of the 99.9th percentile has another cause that is not known yet.
+2.3 ms in an earlier test.
+
+With segments of 1 GB, Kafka's default, and three minutes for each run, the processor slowed down during the
+second round and stayed slow. So only results of the same round can be compared:
+
+| 99.9th percentile | Round 1 | Round 2, slower | Round 3, slower |
+|---|---|---|---|
+| Kafka 4.4.0 | 1.5 ms | 3.9 ms | 4.0 ms |
+| rusty-kafka | 1.3 ms | 1.8 ms | 1.8 ms |
+| rusty-kafka, `--direct-io true` | 4.2 ms | 4.8 ms | 4.9 ms |
+
+Going by its CPU time, Kafka also ran at the slower speed in all rounds with 64 MB. For Redpanda that is not
+known.
 
     harness/omb.py --memory 4G --workload fast --target kafka --target rusty --target rusty-direct \
         --target redpanda --target redpanda-no-flush
+    harness/omb.py --memory 4G --workload fast --segment-mb 1024 --minutes 3 --target kafka --target rusty \
+        --target rusty-direct
 
 ## Compared with Apache Kafka
 

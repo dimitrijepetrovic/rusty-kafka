@@ -29,7 +29,7 @@ driverClass: io.openmessaging.benchmark.driver.kafka.KafkaBenchmarkDriver
 replicationFactor: {copies}
 topicConfig: |
   min.insync.replicas={min_copies}
-  segment.bytes=67108864
+  segment.bytes={segment_bytes}
   retention.bytes=268435456
 commonConfig: |
   bootstrap.servers={bootstrap}
@@ -54,7 +54,7 @@ producersPerTopic: {clients}
 producerRate: {rate}
 consumerBacklogSizeGB: 0
 warmupDurationMinutes: 1
-testDurationMinutes: 1
+testDurationMinutes: {minutes}
 """
 
 # A rate of 0 lets the benchmark look for the highest one that consumers can follow. That
@@ -104,7 +104,7 @@ def finished(work):
         return None
 
 
-def measure(name, workload, keep):
+def measure(name, workload, keep, segment_mb=64, minutes=1):
     if free() < 2 * KEEP_FREE:
         raise SystemExit(f"only {free() >> 30} GB of disk space free")
     cluster = {**ALL_TARGETS, **MORE_TARGETS, **TIDY}[name]()
@@ -113,8 +113,10 @@ def measure(name, workload, keep):
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     (work / "driver.yaml").write_text(DRIVER.format(
-        name=name, bootstrap=cluster.bootstrap, copies=len(nodes), min_copies=min(len(nodes), 2)))
-    (work / "workload.yaml").write_text(WORKLOAD.format(name=workload, **WORKLOADS[workload]))
+        name=name, bootstrap=cluster.bootstrap, copies=len(nodes), min_copies=min(len(nodes), 2),
+        segment_bytes=segment_mb * 2**20))
+    (work / "workload.yaml").write_text(WORKLOAD.format(
+        name=workload, minutes=minutes, **WORKLOADS[workload]))
     classes = [str(OMB / f"{m}/target/classes") for m in ("benchmark-framework", "driver-kafka", "driver-api")]
     libraries = [str(OMB / f"{m}/target/dependency/*") for m in ("benchmark-framework", "driver-kafka")]
     command = ["java", "-Xms4G", "-Xmx4G", "-XX:+UseG1GC", "-cp", ":".join(classes + libraries),
@@ -125,7 +127,7 @@ def measure(name, workload, keep):
         _, cpu = cluster.usage()
         with open(work / "log", "w") as log:
             process = subprocess.Popen(command, cwd=OMB, stdout=log, stderr=log, env=dict(os.environ))
-            deadline = time.monotonic() + 420
+            deadline = time.monotonic() + 360 + 60 * minutes
             try:
                 # It never exits, as its Kafka driver leaves a thread behind.
                 while not (r := finished(work)):
@@ -170,6 +172,8 @@ def main():
     parser.add_argument("--max-busy", type=float, default=0.25, help="CPU share other programs may use")
     parser.add_argument("--wait", type=float, default=0, help="minutes to wait for a quiet machine")
     parser.add_argument("--memory", help="limit for each node, page cache included, such as 4G")
+    parser.add_argument("--segment-mb", type=int, default=64, help="size of segments; Kafka's default is 1024")
+    parser.add_argument("--minutes", type=int, default=1, help="length of each run after a minute of warm-up")
     args = parser.parse_args()
     Target.memory = args.memory
     if not (OMB / "benchmark-framework/target/dependency").exists():
@@ -184,7 +188,8 @@ def main():
             for name in names if i % 2 == 0 else names[::-1]:
                 busy = wait_until_quiet(args.max_busy, args.wait)
                 try:
-                    result = measure(name, workload, kept / f"{workload}-{name}-{i + 1}.json".replace(" ", "-"))
+                    result = measure(name, workload, kept / f"{workload}-{name}-{i + 1}.json".replace(" ", "-"),
+                                     args.segment_mb, args.minutes)
                 except RuntimeError as e:
                     failed += 1
                     print(f"round {i + 1}, {workload}, {name}: FAILED, {e}", flush=True)

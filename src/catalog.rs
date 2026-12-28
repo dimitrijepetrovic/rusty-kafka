@@ -779,7 +779,8 @@ fn save(dir: &Path, meta: &Metadata) -> anyhow::Result<()> {
 /// Returns the new file, open for writing.
 pub fn replace_file(dir: &Path, name: &str, content: &[u8]) -> std::io::Result<File> {
     let tmp = dir.join(format!("{name}.tmp"));
-    let mut file = File::create(&tmp)?;
+    // A journal also reads what it has written.
+    let mut file = File::options().read(true).write(true).create(true).truncate(true).open(&tmp)?;
     file.write_all(content)?;
     file.sync_all()?;
     fs::rename(&tmp, dir.join(name))?;

@@ -263,8 +263,10 @@ mod tests {
             o.append(commit("g", vec![((A, 0), at(i))])).unwrap();
             largest = largest.max(o.journal().len);
             o.journal().rewrite_at = o.journal().rewrite_at.min(1000);
+            o.journal().wait_for_replacement();
         }
-        assert!(largest < 1000, "{largest}");
+        // The shorter file only takes over with the next commit.
+        assert!(largest < 1300, "{largest}");
         assert_eq!(o.journal().len, fs::metadata(tmp.path().join(FILE)).unwrap().len());
         drop(o);
         assert_eq!(open(tmp.path()).table().offsets["g"][&(A, 0)], at(99));
